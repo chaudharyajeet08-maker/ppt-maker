@@ -88,7 +88,7 @@ async function scanQuestions(pdf) {
           if (k > 0 && arr[k].x - (arr[k - 1].x + arr[k - 1].w) > 4) break;
           joined += arr[k].str;
           const m = /^\s*(\d{1,3})\.(?:\s|$)/.exec(joined);
-          if (m) { cands.push({ n: +m[1], col, top: H - first.y - first.h, page: p }); break; }
+          if (m) { cands.push({ n: +m[1], col, x: first.x, top: H - first.y - first.h, base: H - first.y, page: p }); break; }
         }
       }
     }
@@ -167,7 +167,7 @@ async function buildCrops(onProg) {
     const vp = page.getViewport({ scale: 1 }); const W = vp.width, H = vp.height;
     const tc = await page.getTextContent();
     const allItems = tc.items.filter((it) => it.str.trim() && !/^[■\s]+$/.test(it.str) && !/SPACE FOR ROUGH/i.test(it.str))
-      .map((it) => ({ x: it.transform[4], s: it.str, w: it.width || 0, top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }));
+      .map((it) => ({ x: it.transform[4], s: it.str, w: it.width || 0, fs: it.height || 10, base: H - it.transform[5], top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }));
     const rough = tc.items.filter((it) => /SPACE FOR ROUGH/i.test(it.str)).map((it) => H - it.transform[5] - (it.height || 10));
     const lv = page.getViewport({ scale: R });
     probe.width = lv.width; probe.height = lv.height;
@@ -204,6 +204,19 @@ async function buildCrops(onProg) {
     }
     page.cleanup();
   }
+  // Section headings ("Single Correct Type Questions", "SECTION-II" ...) are never part of a question.
+  const DECOR = /(\bsection\b|type\s+questions?|correct\s+type|numerical\s+(value\s+)?(type|questions?)|integer\s+type|single\s+correct|multiple\s+correct)/i;
+  // where a question that starts at `top` may begin: just above its first line, but never inside the line above it
+  const startEdge = (b, f) => f.top - 4;
+  // Lines just above a question that are NOT part of it: heading-like text at the left margin
+  // (e.g. "Single Correct Type Questions"). They are erased from the crop where they sit, so tall maths on the
+  // question's own first line (fraction numerators, superscripts) is never touched. Big watermark letters are ignored.
+  const aboveItems = (b, f) => b.inCol.filter((i) => i.fs < 30 && i.base < f.base - 4 && (i.x <= f.x + 6 || DECOR.test(i.s)));
+  // where a question may end before the next one at `next`: before any heading that sits between them
+  const endEdge = (b, top, next) => {
+    const hd = b.inCol.filter((i) => DECOR.test(i.s) && i.top > top && i.top < next).map((i) => i.top).sort((x, y) => x - y)[0];
+    return Math.min(next - 4, hd != null ? hd - 2 : Infinity);
+  };
   // lowest point of text OR figure that belongs to the block, going down from fromTop (stops at a big blank band)
   const colBot = (b, fromTop) => {
     const ro = b.rough.filter((t) => t > fromTop).sort((a, c) => a - c)[0];
@@ -219,7 +232,7 @@ async function buildCrops(onProg) {
 
   // work out which slice(s) of which block belong to each question
   const segs = {};                      // n -> [{bi, y0, y1, first}]
-  const add = (n, bi, y0, y1, first) => (segs[n] ||= []).push({ bi, y0, y1, first });
+  const add = (n, bi, y0, y1, first, f) => (segs[n] ||= []).push({ bi, y0, y1, first, f });
   let cur = null, curFull = false, curDone = false;   // question we are inside / ran to the bottom of its column? / already has its options?
   const hasOpts = (b, y0, y1) => {
     const t = b.inCol.filter((i) => i.top >= y0 - 2 && i.bot <= y1 + 2).map((i) => i.s).join(' ');
@@ -229,15 +242,16 @@ async function buildCrops(onProg) {
     const s = b.starts;
     const yTop = Math.max(T0 - 4, b.bannerBottom ? b.bannerBottom + 3 : 0);   // never start inside a page banner
     if (!s.length) {                    // a column with no new question: pure continuation (or unrelated page)
-      if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= yTop - 2)) {
+      if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= yTop - 2 && !DECOR.test(i.s))) {
         const bot = colBot(b, yTop - 2), y1 = Math.min(b.bottomLimit, bot + 6);
         add(cur, bi, yTop, y1, false);
         curFull = bot >= maxBot - 25; curDone = hasOpts(b, yTop, y1);
       } else curFull = false;
       return;
     }
-    if (cur && curFull && !curDone && b.inCol.some((i) => i.top >= yTop - 2 && i.bot < s[0].top - 2)) add(cur, bi, yTop, s[0].top - 4, false);
-    s.forEach((f, i) => add(f.n, bi, f.top - 4, i + 1 < s.length ? s[i + 1].top - 4 : Math.min(b.bottomLimit, colBot(b, f.top) + 6), true));
+    const contAbove = b.inCol.filter((i) => i.top >= yTop - 2 && i.bot < s[0].top - 2 && !DECOR.test(i.s));
+    if (cur && curFull && !curDone && contAbove.length) add(cur, bi, yTop, Math.min(s[0].top - 4, Math.max(...contAbove.map((i) => i.bot)) + 4), false);
+    s.forEach((f, i) => add(f.n, bi, startEdge(b, f), i + 1 < s.length ? endEdge(b, f.top, s[i + 1].top) : Math.min(b.bottomLimit, colBot(b, f.top) + 6), true, f));
     const last = s[s.length - 1], lastSeg = segs[last.n][segs[last.n].length - 1];
     cur = last.n; curFull = colBot(b, last.top) >= maxBot - 25; curDone = hasOpts(b, lastSeg.y0, lastSeg.y1);
   });
@@ -259,7 +273,9 @@ async function buildCrops(onProg) {
     for (const bi of Object.keys(byBlock).filter((k) => blocks[k].p === p)) {
       const b = blocks[bi];
       for (const sg of byBlock[bi]) {
-        const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.right - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first);
+        const wipes = sg.first ? aboveItems(b, sg.f).filter((i) => i.bot + 3 > sg.y0 && i.top - 1 < sg.y1).map((i) => ({
+          x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE })) : [];
+        const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.right - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first, wipes);
         if (part) (parts[sg.n] ||= []).push({ bi: +bi, part });
       }
     }
@@ -273,10 +289,14 @@ async function buildCrops(onProg) {
 
 // cut a region, turn black-on-white into white-on-black, drop faint grey watermark noise
 // (but keep coloured figure parts), and cut empty rows at the bottom (and at the top for continuation pieces)
-function invertRegion(ctx, sx, sy, sw, sh, trimTop) {
+function invertRegion(ctx, sx, sy, sw, sh, trimTop, wipes = []) {
   sx = Math.max(0, Math.round(sx)); sy = Math.max(0, Math.round(sy)); sw = Math.min(Math.round(sw), ctx.canvas.width - sx);
   sh = Math.max(1, Math.min(Math.round(sh), ctx.canvas.height - sy));
   const img = ctx.getImageData(sx, sy, sw, sh); const d = img.data;
+  wipes.forEach((r) => {                              // erase heading-like lines that belong above this question
+    for (let y = Math.max(0, Math.floor(r.y0)); y < Math.min(sh, Math.ceil(r.y1)); y++)
+      for (let x = Math.max(0, Math.floor(r.x0)); x < Math.min(sw, Math.ceil(r.x1)); x++) { const k = (y * sw + x) * 4; d[k] = d[k + 1] = d[k + 2] = 255; }
+  });
   let minY = sh, maxY = -1;
   for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
     const i = (y * sw + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
