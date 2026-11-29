@@ -186,7 +186,19 @@ async function buildCrops(onProg) {
     // otherwise a fixed footer margin. Page numbers etc. below it are ignored.
     const fb = ry.filter((y) => y > 0.8 * H)[0];
     const bottomLimit = fb != null ? fb - 1 : H * FOOT;
-    const items = allItems.filter((it) => it.top < bottomLimit);
+    // Without a frame line the limit is only a rough footer margin, so a line that straddles it - or sits directly
+    // against it (fraction denominators, the last row of options) - still belongs to the question. Page numbers do not.
+    const PAGENUM = /^\s*(\[\s*\d{1,3}\s*\]|page\s*\d{1,3})\s*$/i;
+    const pool = allItems.filter((it) => !PAGENUM.test(it.s));
+    const items = pool.filter((it) => it.top < bottomLimit);
+    if (fb == null) {
+      for (let again = true; again;) {
+        again = false;
+        const reach = Math.max(0, ...items.map((i) => i.bot));
+        for (const it of pool) if (!items.includes(it) && it.top <= reach + 3 && it.top < bottomLimit + 14) { items.push(it); again = true; }
+      }
+    }
+    const softLimit = Math.max(bottomLimit, ...items.map((i) => i.bot)) + 1;
     for (const col of [0, 1]) {
       const x0 = (col === 0 ? 0.037 : 0.514) * W, x1 = (col === 0 ? 0.492 : 0.971) * W;
       const inCol = items.filter((it) => it.x >= x0 - 4 && it.x <= x1);
@@ -199,7 +211,7 @@ async function buildCrops(onProg) {
       let left = tMin - 8, right = x1;                          // crop window: the text's own edges, but never across a frame/divider line
       const lr = rx.filter((r) => r < tMin - 1 && r > tMin - 24).pop(); if (lr != null) left = Math.max(left, lr + 3);
       const rr = rx.filter((r) => r > tMax + 1 && r < x1 + 14)[0]; if (rr != null) right = Math.min(right, rr - 3);
-      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, bannerBottom, bottomLimit, left, right,
+      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, bannerBottom, bottomLimit: softLimit, left, right,
         starts: found.filter((f) => f.page === p && f.col === col).sort((a, b) => a.top - b.top) });
     }
     page.cleanup();
