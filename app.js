@@ -112,29 +112,46 @@ async function scanQuestions(pdf) {
 const FOOT = 0.955;   // text below this fraction of the page height is a footer (page number etc.)
 const GAP_PT = 45;    // a blank band taller than this ends a question's figure
 
-// Whiten long straight rules (page frame, centre divider) so they never end up inside a crop.
-// Rules are detected on the untouched image first and wiped afterwards (with a small margin for the
-// anti-aliased edge), so a horizontal rule is still seen as one long line where a vertical rule crosses it.
+// Whiten long straight rules (page frame, centre divider) so they never end up inside a crop,
+// and report where they are (in image pixels). Detection is tolerant: thin/grey hairlines and
+// tiny breaks are fine. Rules are detected on the untouched image first and wiped afterwards.
 function removeRules(img) {
   const { data: d, width: w, height: h } = img;
-  const dark = (i) => (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) < 140;
-  const mask = new Uint8Array(w * h), PAD = 2;
-  const minV = Math.round(h * 0.35), minH = Math.round(w * 0.6);
+  const dark = (i) => (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) < 205;
+  const mask = new Uint8Array(w * h), PAD = 2, TOL = 3;
+  const minV = Math.round(h * 0.35), minHfar = Math.round(w * 0.6), minHnear = Math.round(w * 0.2);
+  const vx = [], hy = [];
+  const vruns = [];
   for (let x = 0; x < w; x++) {                               // vertical rules
-    let run = 0;
+    let start = -1, last = -1, gap = 0;
     for (let y = 0; y <= h; y++) {
-      if (y < h && dark((y * w + x) * 4)) run++;
-      else { if (run >= minV) for (let k = y - run; k < y; k++) for (let dx = -PAD; dx <= PAD; dx++) if (x + dx >= 0 && x + dx < w) mask[k * w + x + dx] = 1; run = 0; }
+      const dk = y < h && dark((y * w + x) * 4);
+      if (dk) { if (start < 0) start = y; last = y; gap = 0; }
+      else if (start >= 0 && (++gap > TOL || y === h)) {
+        if (last - start + 1 >= minV) { vruns.push([x, start, last]); vx.push(x); }
+        start = -1; gap = 0;
+      }
     }
   }
+  const nearV = (x) => vx.some((v) => Math.abs(v - x) <= 8);
+  const hruns = [];
   for (let y = 0; y < h; y++) {                               // horizontal rules
-    let run = 0;
+    let start = -1, last = -1, gap = 0;
     for (let x = 0; x <= w; x++) {
-      if (x < w && dark((y * w + x) * 4)) run++;
-      else { if (run >= minH) for (let k = x - run; k < x; k++) for (let dy = -PAD; dy <= PAD; dy++) if (y + dy >= 0 && y + dy < h) mask[(y + dy) * w + k] = 1; run = 0; }
+      const dk = x < w && dark((y * w + x) * 4);
+      if (dk) { if (start < 0) start = x; last = x; gap = 0; }
+      else if (start >= 0 && (++gap > TOL || x === w)) {
+        const len = last - start + 1;
+        if (len >= minHfar || (len >= minHnear && (nearV(start) || nearV(last)))) { hruns.push([y, start, last]); hy.push(y); }
+        start = -1; gap = 0;
+      }
     }
   }
-  for (let i = 0; i < mask.length; i++) if (mask[i]) { const k = i * 4; d[k] = d[k + 1] = d[k + 2] = 255; }
+  vruns.forEach(([x, a, b]) => { for (let y = a; y <= b; y++) for (let dx = -PAD; dx <= PAD; dx++) if (x + dx >= 0 && x + dx < w) mask[y * w + x + dx] = 1; });
+  hruns.forEach(([y, a, b]) => { for (let x = a; x <= b; x++) for (let dy = -PAD; dy <= PAD; dy++) if (y + dy >= 0 && y + dy < h) mask[(y + dy) * w + x] = 1; });
+  for (let k = 0; k < mask.length; k++) if (mask[k]) { const q = k * 4; d[q] = d[q + 1] = d[q + 2] = 255; }
+  const cluster = (a) => { const out = []; [...new Set(a)].sort((p, q) => p - q).forEach((v) => { const L = out[out.length - 1]; if (L && v - L.hi <= 3) L.hi = v; else out.push({ lo: v, hi: v }); }); return out.map((c) => (c.lo + c.hi) / 2); };
+  return { v: cluster(vx), h: cluster(hy) };
 }
 
 async function buildCrops(onProg) {
@@ -150,14 +167,16 @@ async function buildCrops(onProg) {
     const vp = page.getViewport({ scale: 1 }); const W = vp.width, H = vp.height;
     const tc = await page.getTextContent();
     const items = tc.items.filter((it) => it.str.trim() && !/^[■\s]+$/.test(it.str) && !/SPACE FOR ROUGH/i.test(it.str))
-      .map((it) => ({ x: it.transform[4], top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }))
+      .map((it) => ({ x: it.transform[4], w: it.width || 0, top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }))
       .filter((it) => it.top < H * FOOT);
     const rough = tc.items.filter((it) => /SPACE FOR ROUGH/i.test(it.str)).map((it) => H - it.transform[5] - (it.height || 10));
     const lv = page.getViewport({ scale: R });
     probe.width = lv.width; probe.height = lv.height;
     pctx.fillStyle = '#fff'; pctx.fillRect(0, 0, probe.width, probe.height);
     await page.render({ canvasContext: pctx, viewport: lv }).promise;
-    const img = pctx.getImageData(0, 0, probe.width, probe.height); removeRules(img);
+    const img = pctx.getImageData(0, 0, probe.width, probe.height);
+    const rules = removeRules(img);
+    const rx = rules.v.map((v) => v / R), ry = rules.h.map((v) => v / R);   // rule positions in pt
     for (const col of [0, 1]) {
       const x0 = (col === 0 ? 0.037 : 0.514) * W, x1 = (col === 0 ? 0.492 : 0.971) * W;
       const inCol = items.filter((it) => it.x >= x0 - 4 && it.x <= x1);
@@ -166,8 +185,11 @@ async function buildCrops(onProg) {
         const k = (y * img.width + x) * 4;
         if (img.data[k] * 0.299 + img.data[k + 1] * 0.587 + img.data[k + 2] * 0.114 < 205) { ink[y] = 1; break; }
       }
-      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough,
-        left: inCol.length ? Math.min(...inCol.map((i) => i.x)) - 8 : x0,   // text's own left edge, so stacked pieces line up
+      const tMin = inCol.length ? Math.min(...inCol.map((i) => i.x)) : x0, tMax = inCol.length ? Math.max(...inCol.map((i) => i.x + i.w)) : x1;
+      let left = tMin - 8, right = x1;                          // crop window: the text's own edges, but never across a frame/divider line
+      const lr = rx.filter((r) => r < tMin - 1 && r > tMin - 24).pop(); if (lr != null) left = Math.max(left, lr + 3);
+      const rr = rx.filter((r) => r > tMax + 1 && r < x1 + 14)[0]; if (rr != null) right = Math.min(right, rr - 3);
+      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, left, right,
         starts: found.filter((f) => f.page === p && f.col === col).sort((a, b) => a.top - b.top) });
     }
     page.cleanup();
@@ -175,7 +197,8 @@ async function buildCrops(onProg) {
   // lowest point of text OR figure that belongs to the block, going down from fromTop (stops at a big blank band)
   const colBot = (b, fromTop) => {
     const ro = b.rough.filter((t) => t > fromTop).sort((a, c) => a - c)[0];
-    const limit = Math.min(b.H * FOOT, ro != null ? ro - 2 : Infinity);
+    const fr = b.ry.filter((y) => y > fromTop + 8)[0];                     // frame bottom line: nothing below it belongs to the question
+    const limit = Math.min(b.H * FOOT, ro != null ? ro - 2 : Infinity, fr != null ? fr - 2 : Infinity);
     let last = fromTop + 20, gap = 0;
     for (let r = Math.floor(fromTop * R); r < Math.min(b.ink.length, Math.floor(limit * R)); r++) {
       if (b.ink[r]) { last = r / R; gap = 0; } else if (++gap > GAP_PT * R) break;
@@ -221,7 +244,7 @@ async function buildCrops(onProg) {
     for (const bi of Object.keys(byBlock).filter((k) => blocks[k].p === p)) {
       const b = blocks[bi];
       for (const sg of byBlock[bi]) {
-        const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.x1 - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first);
+        const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.right - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first);
         if (part) (parts[sg.n] ||= []).push({ bi: +bi, part });
       }
     }
