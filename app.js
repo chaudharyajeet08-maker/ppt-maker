@@ -168,7 +168,10 @@ async function asDataUrl(path) {
 }
 const pt = (v) => v / 72;                // pt -> inches
 
-async function makePptx(subject, from, to, chapter, test) {
+async function makePptx(subject, from, to, chapter, test, fmt) {
+  const safe = (t) => t.replace(/[^\w\-]+/g, '_');
+  const base = `${subject}_${safe(test || 'Test').slice(0, 80)}_Discussion`;
+  if (fmt === 'pdf') { await makePdfFile(subject, from, to, chapter, test, `${base}.pdf`); return; }
   const P = new PptxGenJS();
   P.defineLayout({ name: 'W', width: 960 / 72, height: 540 / 72 }); P.layout = 'W';
   const full = (key) => { const s = P.addSlide(); s.background = { color: '000000' }; s.addImage({ data: assets[key], x: 0, y: 0, w: 960 / 72, h: 540 / 72 }); return s; };
@@ -189,8 +192,86 @@ async function makePptx(subject, from, to, chapter, test) {
     s.addImage({ data: c.url, x: pt(40), y: pt(76), w: pt(wpt * sc), h: pt(hpt * sc) });
   }
   ['homework', 'next', 'road', 'books', 'thanks'].forEach(full);
-  const safe = (t) => t.replace(/[^\w\-]+/g, '_');
-  await P.writeFile({ fileName: `${subject}_${safe(test || 'Test').slice(0, 80)}_Discussion.pptx` });
+  await P.writeFile({ fileName: `${base}.pptx` });
+  if (fmt === 'both') await makePdfFile(subject, from, to, chapter, test, `${base}.pdf`);
+}
+
+// ---------- PDF (same slides, drawn on canvas, embedded as JPEG pages) ----------
+const loadImg = (url) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+const toJpeg = async (cv) => new Uint8Array(await (await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.9))).arrayBuffer());
+
+function wrapLines(ctx, text, maxW) {
+  const out = []; let line = '';
+  for (const w of String(text).split(/\s+/).filter(Boolean)) {
+    const t = line ? line + ' ' + w : w;
+    if (line && ctx.measureText(t).width > maxW) { out.push(line); line = w; } else line = t;
+  }
+  if (line) out.push(line);
+  return out;
+}
+
+async function makePdfFile(subject, from, to, chapter, test, fileName) {
+  const W = 1920, H = 1080, K = 2;               // 1 pt on the 960x540 slide = 2 px here
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  const im = {}; for (const k of Object.keys(assets)) im[k] = await loadImg(assets[k]);
+  const pages = [];
+  const full = async (key) => { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.drawImage(im[key], 0, 0, W, H); pages.push(await toJpeg(cv)); };
+
+  // cover
+  await full('cover'); pages.pop();
+  ctx.drawImage(im.cover, 0, 0, W, H);
+  const cx = (v) => v * W / 1334;                 // cover coordinates (1334px wide) -> canvas px
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#fff';
+  ctx.font = 'bold 60px Arial, Helvetica, sans-serif';
+  ctx.fillText(subject, cx(545 + 100), cx(215 + 30));
+  const bx = cx(40 + 425), bw = cx(850), by = cx(342), bh = cx(120);
+  ctx.font = 'bold 44px Arial, Helvetica, sans-serif';
+  const cl = wrapLines(ctx, chapter || '', bw);
+  ctx.font = 'bold 30px Arial, Helvetica, sans-serif';
+  const tl = wrapLines(ctx, test || '', bw);
+  const lh1 = 52, lh2 = 36, total = cl.length * lh1 + tl.length * lh2;
+  let y = by + bh / 2 - total / 2;
+  ctx.font = 'bold 44px Arial, Helvetica, sans-serif'; ctx.fillStyle = '#fff';
+  cl.forEach((l) => { ctx.fillText(l, bx, y + lh1 / 2); y += lh1; });
+  ctx.font = 'bold 30px Arial, Helvetica, sans-serif'; ctx.fillStyle = '#ffff50';
+  tl.forEach((l) => { ctx.fillText(l, bx, y + lh2 / 2); y += lh2; });
+  pages.push(await toJpeg(cv));
+
+  await full('goal');
+  for (let n = from; n <= to; n++) {
+    const c = crops[n]; if (!c) continue;
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(im.pill, 25 * K, 10 * K, 46 * 590 / 157 * K, 46 * K);
+    ctx.drawImage(im.logo, 895 * K, 8 * K, 54 * 160 / 150 * K, 54 * K);
+    const wpt = c.w / SCALE, hpt = c.h / SCALE;
+    const sc = Math.min(2.4, 880 / wpt, 440 / hpt);
+    ctx.drawImage(await loadImg(c.url), 40 * K, 76 * K, wpt * sc * K, hpt * sc * K);
+    pages.push(await toJpeg(cv));
+  }
+  for (const k of ['homework', 'next', 'road', 'books', 'thanks']) await full(k);
+
+  // minimal PDF writer: one full-bleed JPEG per 960x540pt page
+  const enc = new TextEncoder(); const parts = []; const offs = []; let len = 0;
+  const push = (x) => { const b = typeof x === 'string' ? enc.encode(x) : x; parts.push(b); len += b.length; };
+  const begin = (id) => { offs[id] = len; push(`${id} 0 obj\n`); };
+  const n = pages.length;
+  push('%PDF-1.4\n');
+  begin(1); push('<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+  begin(2); push(`<< /Type /Pages /Count ${n} /Kids [${pages.map((_, i) => `${3 + 3 * i} 0 R`).join(' ')}] >>\nendobj\n`);
+  pages.forEach((jpg, i) => {
+    begin(3 + 3 * i); push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] /Resources << /XObject << /Im0 ${5 + 3 * i} 0 R >> >> /Contents ${4 + 3 * i} 0 R >>\nendobj\n`);
+    const cs = 'q 960 0 0 540 0 0 cm /Im0 Do Q';
+    begin(4 + 3 * i); push(`<< /Length ${cs.length} >>\nstream\n${cs}\nendstream\nendobj\n`);
+    begin(5 + 3 * i); push(`<< /Type /XObject /Subtype /Image /Width ${W} /Height ${H} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`); push(jpg); push('\nendstream\nendobj\n');
+  });
+  const count = 3 + 3 * n, xref = len;
+  push(`xref\n0 ${count}\n0000000000 65535 f \n`);
+  for (let id = 1; id < count; id++) push(String(offs[id]).padStart(10, '0') + ' 00000 n \n');
+  push(`trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+  const url = URL.createObjectURL(new Blob(parts, { type: 'application/pdf' }));
+  const a = document.createElement('a'); a.href = url; a.download = fileName; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 let assets = null;
@@ -201,6 +282,8 @@ $('go').onclick = async () => {
     chap: q(`.chap[data-s=${s}]`)[0].value.trim(),
   })).filter((r) => r.on && r.from && r.to && r.to >= r.from);
   if (!rows.length) { setStatus('Select at least one subject (with a question range).', 'warn'); return; }
+  const fmt = document.querySelector('input[name=fmt]:checked').value;
+  const label = { ppt: 'PPT', pdf: 'PDF', both: 'PPT and PDF' }[fmt];
   $('go').disabled = true;
   try {
     if (!assets) {
@@ -214,12 +297,12 @@ $('go').onclick = async () => {
     }
     let i = 0;
     for (const r of rows) {
-      setStatus(`Building the ${r.s} PPT...`); setBar(0.9 + 0.1 * (i / rows.length));
-      await makePptx(r.s, r.from, Math.min(r.to, found.length), r.chap, $('test').value.trim());
+      setStatus(`Building the ${r.s} ${label}...`); setBar(0.9 + 0.1 * (i / rows.length));
+      await makePptx(r.s, r.from, Math.min(r.to, found.length), r.chap, $('test').value.trim(), fmt);
       i++;
     }
-    setBar(1); setStatus(`Done! ${rows.length} PPT file(s) downloaded.`);
+    setBar(1); setStatus(`Done! ${rows.length * (fmt === 'both' ? 2 : 1)} file(s) downloaded (${label}).`);
   } catch (e) { console.error(e); setStatus('Error: ' + e.message, 'err'); }
   $('go').disabled = false;
 };
-window.__app = { get found() { return found; }, get crops() { return crops; } };
+window.__app = { get found() { return found; }, get crops() { return crops; }, makePdfFile, setAssets: (a) => { assets = a; }, setScale: () => SCALE };

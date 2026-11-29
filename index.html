@@ -31,6 +31,7 @@ button:disabled{background:#3a3a44;color:#888;cursor:not-allowed}
 #status{margin-top:10px;font-size:13px;color:#cfcfd6;min-height:18px;white-space:pre-line}
 #status.warn{color:#ffb84d}
 #status.err{color:#ff6b6b}
+.fmt{display:flex;gap:18px;flex-wrap:wrap}.fmt label{display:flex;align-items:center;gap:7px;font-size:14px;cursor:pointer}.fmt input{width:17px;height:17px;accent-color:#e8651a}
 .hint{font-size:12px;color:#7d7d86;margin-top:8px}
 @media(max-width:560px){td.ch{display:none}}
 </style>
@@ -38,7 +39,7 @@ button:disabled{background:#3a3a44;color:#888;cursor:not-allowed}
 <body>
 <div class="wrap">
   <h1>PPT <span>Maker</span></h1>
-  <p class="sub">Upload a question paper PDF, pick the subjects, and get a Test Discussion PPT. Everything runs in your browser; your PDF is never uploaded anywhere.</p>
+  <p class="sub">Upload a question paper PDF, pick the subjects, and get a Test Discussion PPT, PDF, or both. Everything runs in your browser; your PDF is never uploaded anywhere.</p>
 
   <div class="card">
     <h2>1. Question paper (PDF)</h2>
@@ -61,7 +62,16 @@ button:disabled{background:#3a3a44;color:#888;cursor:not-allowed}
     <input id="test" type="text" placeholder="MS-02_22-Nov-2026_ROI Pro Max Achievers 2.0_Class Dropper_Ph-7">
   </div>
 
-  <button id="go" disabled>Create PPT</button>
+  <div class="card">
+    <h2>4. Output format</h2>
+    <div class="fmt">
+      <label><input type="radio" name="fmt" value="ppt"> PPT only</label>
+      <label><input type="radio" name="fmt" value="pdf"> PDF only</label>
+      <label><input type="radio" name="fmt" value="both" checked> PPT + PDF</label>
+    </div>
+  </div>
+
+  <button id="go" disabled>Create</button>
   <div class="bar" id="bar"><i id="barfill"></i></div>
   <div id="status"></div>
 </div>
