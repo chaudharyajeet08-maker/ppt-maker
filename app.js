@@ -166,9 +166,8 @@ async function buildCrops(onProg) {
     const page = await pdf.getPage(p);
     const vp = page.getViewport({ scale: 1 }); const W = vp.width, H = vp.height;
     const tc = await page.getTextContent();
-    const items = tc.items.filter((it) => it.str.trim() && !/^[■\s]+$/.test(it.str) && !/SPACE FOR ROUGH/i.test(it.str))
-      .map((it) => ({ x: it.transform[4], s: it.str, w: it.width || 0, top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }))
-      .filter((it) => it.top < H * FOOT);
+    const allItems = tc.items.filter((it) => it.str.trim() && !/^[■\s]+$/.test(it.str) && !/SPACE FOR ROUGH/i.test(it.str))
+      .map((it) => ({ x: it.transform[4], s: it.str, w: it.width || 0, top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }));
     const rough = tc.items.filter((it) => /SPACE FOR ROUGH/i.test(it.str)).map((it) => H - it.transform[5] - (it.height || 10));
     const lv = page.getViewport({ scale: R });
     probe.width = lv.width; probe.height = lv.height;
@@ -183,6 +182,11 @@ async function buildCrops(onProg) {
     }
     const rules = removeRules(img);
     const rx = rules.v.map((v) => v / R), ry = rules.h.map((v) => v / R);   // rule positions in pt
+    // lowest point a question may reach: the page frame's bottom line if there is one (a figure may run right down to it),
+    // otherwise a fixed footer margin. Page numbers etc. below it are ignored.
+    const fb = ry.filter((y) => y > 0.8 * H)[0];
+    const bottomLimit = fb != null ? fb - 1 : H * FOOT;
+    const items = allItems.filter((it) => it.top < bottomLimit);
     for (const col of [0, 1]) {
       const x0 = (col === 0 ? 0.037 : 0.514) * W, x1 = (col === 0 ? 0.492 : 0.971) * W;
       const inCol = items.filter((it) => it.x >= x0 - 4 && it.x <= x1);
@@ -195,7 +199,7 @@ async function buildCrops(onProg) {
       let left = tMin - 8, right = x1;                          // crop window: the text's own edges, but never across a frame/divider line
       const lr = rx.filter((r) => r < tMin - 1 && r > tMin - 24).pop(); if (lr != null) left = Math.max(left, lr + 3);
       const rr = rx.filter((r) => r > tMax + 1 && r < x1 + 14)[0]; if (rr != null) right = Math.min(right, rr - 3);
-      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, bannerBottom, left, right,
+      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, bannerBottom, bottomLimit, left, right,
         starts: found.filter((f) => f.page === p && f.col === col).sort((a, b) => a.top - b.top) });
     }
     page.cleanup();
@@ -204,7 +208,7 @@ async function buildCrops(onProg) {
   const colBot = (b, fromTop) => {
     const ro = b.rough.filter((t) => t > fromTop).sort((a, c) => a - c)[0];
     const fr = b.ry.filter((y) => y > fromTop + 8)[0];                     // frame bottom line: nothing below it belongs to the question
-    const limit = Math.min(b.H * FOOT, ro != null ? ro - 2 : Infinity, fr != null ? fr - 2 : Infinity);
+    const limit = Math.min(b.bottomLimit, ro != null ? ro - 2 : Infinity, fr != null ? fr - 2 : Infinity);
     let last = fromTop + 20, gap = 0;
     for (let r = Math.floor(fromTop * R); r < Math.min(b.ink.length, Math.floor(limit * R)); r++) {
       if (b.ink[r]) { last = r / R; gap = 0; } else if (++gap > GAP_PT * R) break;
@@ -226,14 +230,14 @@ async function buildCrops(onProg) {
     const yTop = Math.max(T0 - 4, b.bannerBottom ? b.bannerBottom + 3 : 0);   // never start inside a page banner
     if (!s.length) {                    // a column with no new question: pure continuation (or unrelated page)
       if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= yTop - 2)) {
-        const bot = colBot(b, yTop - 2), y1 = Math.min(b.H * FOOT, bot + 6);
+        const bot = colBot(b, yTop - 2), y1 = Math.min(b.bottomLimit, bot + 6);
         add(cur, bi, yTop, y1, false);
         curFull = bot >= maxBot - 25; curDone = hasOpts(b, yTop, y1);
       } else curFull = false;
       return;
     }
     if (cur && curFull && !curDone && b.inCol.some((i) => i.top >= yTop - 2 && i.bot < s[0].top - 2)) add(cur, bi, yTop, s[0].top - 4, false);
-    s.forEach((f, i) => add(f.n, bi, f.top - 4, i + 1 < s.length ? s[i + 1].top - 4 : Math.min(b.H * FOOT, colBot(b, f.top) + 6), true));
+    s.forEach((f, i) => add(f.n, bi, f.top - 4, i + 1 < s.length ? s[i + 1].top - 4 : Math.min(b.bottomLimit, colBot(b, f.top) + 6), true));
     const last = s[s.length - 1], lastSeg = segs[last.n][segs[last.n].length - 1];
     cur = last.n; curFull = colBot(b, last.top) >= maxBot - 25; curDone = hasOpts(b, lastSeg.y0, lastSeg.y1);
   });
@@ -294,11 +298,12 @@ function invertRegion(ctx, sx, sy, sw, sh, trimTop) {
 
 // stack the pieces of one question top-to-bottom, then trim empty space left and right
 function stitchTrim(canvases) {
-  const w = Math.max(...canvases.map((c) => c.width)), h = canvases.reduce((a, c) => a + c.height, 0);
+  const GAP = 20;                                   // breathing space between pieces so one never touches the next
+  const w = Math.max(...canvases.map((c) => c.width)), h = canvases.reduce((a, c) => a + c.height, 0) + GAP * (canvases.length - 1);
   const all = document.createElement('canvas'); all.width = w; all.height = h;
   const g = all.getContext('2d', { willReadFrequently: true });
   g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
-  let y = 0; canvases.forEach((c) => { g.drawImage(c, 0, y); y += c.height; });
+  let y = 0; canvases.forEach((c) => { g.drawImage(c, 0, y); y += c.height + GAP; });
   const d = g.getImageData(0, 0, w, h).data;
   let minX = w, maxX = -1;
   for (let yy = 0; yy < h; yy++) for (let x = 0; x < w; x++) if (d[(yy * w + x) * 4] > 60) { if (x < minX) minX = x; if (x > maxX) maxX = x; }
