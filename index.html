@@ -3,13 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PPT Maker – Question Paper → Test Discussion PPT</title>
+<title>PPT Maker – Bhai Ajeet Chaudhary</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#0b0b0d;color:#f2f2f2;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}
 h1{margin:0 0 4px;font-size:26px}
 h1 span{color:#e8651a}
+.by{margin:0 0 10px;font-size:15px;font-weight:600;color:#e8651a;letter-spacing:.3px}
 p.sub{margin:0 0 22px;color:#9a9aa3;font-size:14px}
 .card{background:#16161a;border:1px solid #26262d;border-radius:14px;padding:18px;margin-bottom:16px}
 .card h2{margin:0 0 12px;font-size:15px;color:#e8651a;letter-spacing:.3px}
@@ -39,6 +40,7 @@ button:disabled{background:#3a3a44;color:#888;cursor:not-allowed}
 <body>
 <div class="wrap">
   <h1>PPT <span>Maker</span></h1>
+  <div class="by">by Bhai Ajeet Chaudhary</div>
   <p class="sub">Upload a question paper PDF, pick the subjects, and get a Test Discussion PPT, PDF, or both. Everything runs in your browser; your PDF is never uploaded anywhere.</p>
 
   <div class="card">
@@ -74,6 +76,7 @@ button:disabled{background:#3a3a44;color:#888;cursor:not-allowed}
   <button id="go" disabled>Create</button>
   <div class="bar" id="bar"><i id="barfill"></i></div>
   <div id="status"></div>
+  <div class="hint" style="text-align:center;margin-top:28px">PPT Maker by Bhai Ajeet Chaudhary</div>
 </div>
 <script src="vendor/pptxgen.bundle.js"></script>
 <script type="module" src="app.js"></script>
