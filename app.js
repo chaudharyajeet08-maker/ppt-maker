@@ -103,60 +103,122 @@ async function scanQuestions(pdf) {
 }
 
 // ---------- Crop ----------
+// Each question is cut out of the page(s) it lives on. A question may
+//  - sit in either column (left/right) of a page,
+//  - continue from the bottom of one column to the top of the next column, or
+//  - continue from the last column of one page to the first column of the next page.
+// Pieces are found in reading order (page, left column, right column) and stacked into one image.
+const FOOT = 0.955;   // text below this fraction of the page height is a footer (page number etc.)
+
 async function buildCrops(onProg) {
-  const byPage = {};
-  found.forEach((f) => (byPage[f.page] ||= []).push(f));
-  const pages = Object.keys(byPage).map(Number).sort((a, b) => a - b);
+  const N = pdf.numPages, firstP = found[0].page, lastN = found[found.length - 1].n;
+  const T0 = Math.min(...found.map((f) => f.top));   // where a column's first question normally starts
+
+  // pass 1: text geometry of every column block, in reading order
+  const blocks = [];
+  for (let p = firstP; p <= N; p++) {
+    const page = await pdf.getPage(p);
+    const vp = page.getViewport({ scale: 1 }); const W = vp.width, H = vp.height;
+    const tc = await page.getTextContent();
+    const items = tc.items.filter((it) => it.str.trim() && !/^[■\s]+$/.test(it.str) && !/SPACE FOR ROUGH/i.test(it.str))
+      .map((it) => ({ x: it.transform[4], top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }))
+      .filter((it) => it.top < H * FOOT);
+    for (const col of [0, 1]) {
+      const x0 = (col === 0 ? 0.037 : 0.514) * W, x1 = (col === 0 ? 0.492 : 0.971) * W;
+      const inCol = items.filter((it) => it.x >= x0 - 4 && it.x <= x1);
+      blocks.push({ p, col, W, H, x0, x1, inCol,
+        left: inCol.length ? Math.min(...inCol.map((i) => i.x)) - 8 : x0,   // text's own left edge, so stacked pieces line up
+        starts: found.filter((f) => f.page === p && f.col === col).sort((a, b) => a.top - b.top) });
+    }
+    page.cleanup();
+  }
+  const maxBot = Math.max(...blocks.flatMap((b) => b.inCol.map((i) => i.bot)), 0);
+  const colBot = (b, fromTop) => Math.max(...b.inCol.filter((i) => i.top >= fromTop).map((i) => i.bot), fromTop + 20);
+
+  // work out which slice(s) of which block belong to each question
+  const segs = {};                      // n -> [{bi, y0, y1, first}]
+  const add = (n, bi, y0, y1, first) => (segs[n] ||= []).push({ bi, y0, y1, first });
+  let cur = null, curFull = false;      // question we are inside, and did it run to the bottom of its column?
+  blocks.forEach((b, bi) => {
+    const s = b.starts;
+    if (!s.length) {                    // a column with no new question: pure continuation (or unrelated page)
+      if (cur && curFull && cur !== lastN && b.inCol.some((i) => i.top >= T0 - 6)) {
+        add(cur, bi, T0 - 4, Math.min(b.H * FOOT, colBot(b, T0 - 6) + 6), false);
+        curFull = colBot(b, T0 - 6) >= maxBot - 25;
+      } else curFull = false;
+      return;
+    }
+    if (cur && curFull && b.inCol.some((i) => i.top >= T0 - 6 && i.bot < s[0].top - 2)) add(cur, bi, T0 - 4, s[0].top - 4, false);
+    s.forEach((f, i) => add(f.n, bi, f.top - 4, i + 1 < s.length ? s[i + 1].top - 4 : Math.min(b.H * FOOT, colBot(b, f.top) + 6), true));
+    const last = s[s.length - 1];
+    cur = last.n; curFull = colBot(b, last.top) >= maxBot - 25;
+  });
+
+  // pass 2: render each needed page once and cut the slices
+  const byBlock = {};
+  Object.entries(segs).forEach(([n, arr]) => arr.forEach((sg) => (byBlock[sg.bi] ||= []).push({ n: +n, ...sg })));
+  const pagesNeeded = [...new Set(Object.keys(byBlock).map((bi) => blocks[bi].p))].sort((a, b) => a - b);
+  const parts = {};
   const cv = document.createElement('canvas'); const ctx = cv.getContext('2d', { willReadFrequently: true });
   let done = 0;
-  for (const p of pages) {
+  for (const p of pagesNeeded) {
     const page = await pdf.getPage(p);
     const vp = page.getViewport({ scale: SCALE });
-    const W = vp.width / SCALE, H = vp.height / SCALE;
     cv.width = vp.width; cv.height = vp.height;
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
     await page.render({ canvasContext: ctx, viewport: vp }).promise;
-    const tc = await page.getTextContent();
-    const items = tc.items.filter((it) => it.str.trim() && !/^[■\s]+$/.test(it.str) && !/SPACE FOR ROUGH/i.test(it.str))
-      .map((it) => ({ x: it.transform[4], top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }));
-    for (const col of [0, 1]) {
-      const list = byPage[p].filter((f) => f.col === col).sort((a, b) => a.top - b.top);
-      const x0 = (col === 0 ? 0.037 : 0.514) * W, x1 = (col === 0 ? 0.492 : 0.971) * W;
-      list.forEach((f, i) => {
-        const y0 = f.top - 4;
-        let y1;
-        if (i + 1 < list.length) y1 = list[i + 1].top - 4;
-        else {
-          const inCol = items.filter((it) => it.x >= x0 - 4 && it.x <= x1 && it.top >= f.top && it.bot < H - 14);
-          y1 = Math.min(H - 14, Math.max(...inCol.map((it) => it.bot), f.top + 20) + 6);
-        }
-        crops[f.n] = invertTrim(ctx, x0 * SCALE, y0 * SCALE, (x1 - x0) * SCALE, (y1 - y0) * SCALE);
-      });
+    for (const bi of Object.keys(byBlock).filter((k) => blocks[k].p === p)) {
+      const b = blocks[bi];
+      for (const sg of byBlock[bi]) {
+        const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.x1 - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first);
+        if (part) (parts[sg.n] ||= []).push({ bi: +bi, part });
+      }
     }
     page.cleanup();
-    done++; onProg(done / pages.length);
+    done++; onProg(done / pagesNeeded.length);
     await new Promise((r) => setTimeout(r));
   }
+  for (const n of Object.keys(parts)) crops[n] = stitchTrim(parts[n].sort((a, b) => a.bi - b.bi).map((x) => x.part));
   cropsReady = true;
 }
 
-function invertTrim(ctx, sx, sy, sw, sh) {
-  sx = Math.round(sx); sy = Math.max(0, Math.round(sy)); sw = Math.round(sw); sh = Math.max(1, Math.round(sh));
+// cut a region, turn black-on-white into white-on-black, drop faint watermark noise,
+// and cut empty rows at the bottom (and at the top for continuation pieces)
+function invertRegion(ctx, sx, sy, sw, sh, trimTop) {
+  sx = Math.round(sx); sy = Math.max(0, Math.round(sy)); sw = Math.round(sw);
+  sh = Math.max(1, Math.min(Math.round(sh), ctx.canvas.height - sy));
   const img = ctx.getImageData(sx, sy, sw, sh); const d = img.data;
-  let minX = sw, maxX = -1, maxY = -1;
+  let minY = sh, maxY = -1;
   for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
     const i = (y * sw + x) * 4;
     const g = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) | 0;
-    let v = 255 - g; if (v < 55) v = 0;          // remove faint watermark / background noise
+    let v = 255 - g; if (v < 55) v = 0;
     d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
-    if (v > 60) { if (x < minX) minX = x; if (x > maxX) maxX = x; if (y > maxY) maxY = y; }
+    if (v > 60) { if (y < minY) minY = y; if (y > maxY) maxY = y; }
   }
-  if (maxX < 0) { minX = 0; maxX = sw - 1; maxY = sh - 1; }
-  const cx0 = Math.max(0, minX - 6), cx1 = Math.min(sw, maxX + 7), cy1 = Math.min(sh, maxY + 9);
+  if (maxY < 0) return null;                         // nothing but blank space
+  const y0 = trimTop ? Math.max(0, minY - 4) : 0, y1 = Math.min(sh, maxY + 9);
   const tmp = document.createElement('canvas'); tmp.width = sw; tmp.height = sh;
   tmp.getContext('2d').putImageData(img, 0, 0);
-  const out = document.createElement('canvas'); out.width = cx1 - cx0; out.height = cy1;
-  out.getContext('2d').drawImage(tmp, cx0, 0, cx1 - cx0, cy1, 0, 0, cx1 - cx0, cy1);
+  const out = document.createElement('canvas'); out.width = sw; out.height = y1 - y0;
+  out.getContext('2d').drawImage(tmp, 0, y0, sw, y1 - y0, 0, 0, sw, y1 - y0);
+  return out;
+}
+
+// stack the pieces of one question top-to-bottom, then trim empty space left and right
+function stitchTrim(canvases) {
+  const w = Math.max(...canvases.map((c) => c.width)), h = canvases.reduce((a, c) => a + c.height, 0);
+  const all = document.createElement('canvas'); all.width = w; all.height = h;
+  const g = all.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+  let y = 0; canvases.forEach((c) => { g.drawImage(c, 0, y); y += c.height; });
+  const d = g.getImageData(0, 0, w, h).data;
+  let minX = w, maxX = -1;
+  for (let yy = 0; yy < h; yy++) for (let x = 0; x < w; x++) if (d[(yy * w + x) * 4] > 60) { if (x < minX) minX = x; if (x > maxX) maxX = x; }
+  if (maxX < 0) { minX = 0; maxX = w - 1; }
+  const cx0 = Math.max(0, minX - 6), cx1 = Math.min(w, maxX + 7);
+  const out = document.createElement('canvas'); out.width = cx1 - cx0; out.height = h;
+  out.getContext('2d').drawImage(all, cx0, 0, cx1 - cx0, h, 0, 0, cx1 - cx0, h);
   return { url: out.toDataURL('image/png'), w: out.width, h: out.height };
 }
 
