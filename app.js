@@ -169,7 +169,7 @@ function fitPt(text, basePt, maxWpt) {          // shrink font so text fits maxW
   while (f > 8) { _mc.font = `bold ${f}px Arial, Helvetica, sans-serif`; if (_mc.measureText(text).width <= maxWpt) break; f -= 1; }
   return f;
 }
-const COVER = { batch: { x: 487, y: 86, w: 166, h: 40 }, pill: { x: 662, y: 463, w: 293, h: 58 } };  // pt on the 960x540 slide
+const COVER = { batch: { x: 436, y: 86, w: 304, h: 40 }, pill: { x: 662, y: 463, w: 293, h: 58 } };  // pt on the 960x540 slide
 function namePillCanvas() {
   const S = 4, w = COVER.pill.w * S, h = COVER.pill.h * S, r = h / 2, b = 3 * S / 2;
   const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
@@ -198,7 +198,7 @@ async function makePptx(subject, from, to, chapter, test, fmt) {
   s.addText([{ text: chapter || '', options: { fontSize: 22, color: 'FFFFFF', bold: true, breakLine: true } }, { text: test || '', options: { fontSize: 15, color: 'FFFF50', bold: true } }],
     { x: pt(px(40)), y: pt(px(342)), w: pt(px(850)), h: pt(px(120)), align: 'center', valign: 'middle', fontFace: 'Arial' });
   const batch = $('batch').value.trim(), faculty = $('faculty').value.trim();
-  if (batch) s.addText(batch, { x: pt(COVER.batch.x), y: pt(COVER.batch.y), w: pt(COVER.batch.w), h: pt(COVER.batch.h), align: 'center', valign: 'middle', fontFace: 'Arial', bold: true, fontSize: fitPt(batch, 28, COVER.batch.w - 6), color: 'FFFFFF', margin: 0 });
+  if (batch) s.addText(batch, { x: pt(COVER.batch.x), y: pt(COVER.batch.y), w: pt(COVER.batch.w), h: pt(COVER.batch.h), align: 'center', valign: 'middle', fontFace: 'Arial', bold: true, fontSize: fitPt(batch, 30, COVER.batch.w - 10), color: 'FFFFFF', margin: 0 });
   if (faculty) {
     const P0 = COVER.pill, txt = 'By – ' + faculty;
     s.addImage({ data: namePillCanvas().toDataURL('image/png'), x: pt(P0.x), y: pt(P0.y), w: pt(P0.w), h: pt(P0.h) });
@@ -261,7 +261,7 @@ async function makePdfFile(subject, from, to, chapter, test, fileName) {
   tl.forEach((l) => { ctx.fillText(l, bx, y + lh2 / 2); y += lh2; });
   const batch = $('batch').value.trim(), faculty = $('faculty').value.trim();
   ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  if (batch) { ctx.font = `bold ${fitPt(batch, 28, COVER.batch.w - 6) * K}px Arial, Helvetica, sans-serif`; ctx.fillText(batch, (COVER.batch.x + COVER.batch.w / 2) * K, (COVER.batch.y + COVER.batch.h / 2) * K); }
+  if (batch) { ctx.font = `bold ${fitPt(batch, 30, COVER.batch.w - 10) * K}px Arial, Helvetica, sans-serif`; ctx.fillText(batch, (COVER.batch.x + COVER.batch.w / 2) * K, (COVER.batch.y + COVER.batch.h / 2) * K); }
   if (faculty) {
     const P0 = COVER.pill, txt = 'By – ' + faculty;
     ctx.drawImage(namePillCanvas(), P0.x * K, P0.y * K, P0.w * K, P0.h * K);
