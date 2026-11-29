@@ -147,7 +147,7 @@ function invertTrim(ctx, sx, sy, sw, sh) {
   for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
     const i = (y * sw + x) * 4;
     const g = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) | 0;
-    const v = 255 - g;
+    let v = 255 - g; if (v < 55) v = 0;          // remove faint watermark / background noise
     d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
     if (v > 60) { if (x < minX) minX = x; if (x > maxX) maxX = x; if (y > maxY) maxY = y; }
   }
@@ -176,6 +176,14 @@ function namePillCanvas() {
   x.beginPath(); x.moveTo(r, b); x.lineTo(w - r, b); x.arc(w - r, h / 2, r - b, -Math.PI / 2, Math.PI / 2); x.lineTo(r, h - b); x.arc(r, h / 2, r - b, Math.PI / 2, Math.PI * 1.5); x.closePath();
   x.fillStyle = '#e5611b'; x.fill(); x.lineWidth = b * 1.3; x.strokeStyle = '#ffffff'; x.stroke();
   return c;
+}
+
+// question placement on the 960x540pt slide: as large as fits, centred horizontally
+function qLayout(c) {
+  const wpt = c.w / SCALE, hpt = c.h / SCALE;
+  const sc = Math.min(3.5, 910 / wpt, 448 / hpt);
+  const w = wpt * sc, h = hpt * sc;
+  return { x: (960 - w) / 2, y: 76, w, h };
 }
 const A = (n) => `assets/${n}`;
 async function asDataUrl(path) {
@@ -210,9 +218,8 @@ async function makePptx(subject, from, to, chapter, test, fmt) {
     s = P.addSlide(); s.background = { color: '000000' };
     s.addImage({ data: assets.pill, x: pt(25), y: pt(10), h: pt(46), w: pt(46 * 590 / 157) });
     s.addImage({ data: assets.logo, x: pt(895), y: pt(8), h: pt(54), w: pt(54 * 160 / 150) });
-    const wpt = c.w / SCALE, hpt = c.h / SCALE;
-    const sc = Math.min(2.4, 880 / wpt, 440 / hpt);
-    s.addImage({ data: c.url, x: pt(40), y: pt(76), w: pt(wpt * sc), h: pt(hpt * sc) });
+    const L = qLayout(c);
+    s.addImage({ data: c.url, x: pt(L.x), y: pt(L.y), w: pt(L.w), h: pt(L.h) });
   }
   ['homework', 'next', 'road', 'books', 'thanks'].forEach(full);
   await P.writeFile({ fileName: `${base}.pptx` });
@@ -276,9 +283,8 @@ async function makePdfFile(subject, from, to, chapter, test, fileName) {
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
     ctx.drawImage(im.pill, 25 * K, 10 * K, 46 * 590 / 157 * K, 46 * K);
     ctx.drawImage(im.logo, 895 * K, 8 * K, 54 * 160 / 150 * K, 54 * K);
-    const wpt = c.w / SCALE, hpt = c.h / SCALE;
-    const sc = Math.min(2.4, 880 / wpt, 440 / hpt);
-    ctx.drawImage(await loadImg(c.url), 40 * K, 76 * K, wpt * sc * K, hpt * sc * K);
+    const L = qLayout(c);
+    ctx.drawImage(await loadImg(c.url), L.x * K, L.y * K, L.w * K, L.h * K);
     pages.push(await toJpeg(cv));
   }
   for (const k of ['homework', 'next', 'road', 'books', 'thanks']) await full(k);
