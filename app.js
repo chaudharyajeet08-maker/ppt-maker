@@ -161,6 +161,22 @@ function invertTrim(ctx, sx, sy, sw, sh) {
 }
 
 // ---------- PPT ----------
+
+// ---------- cover helpers (batch code + faculty name) ----------
+const _mc = document.createElement('canvas').getContext('2d');
+function fitPt(text, basePt, maxWpt) {          // shrink font so text fits maxWpt
+  let f = basePt;
+  while (f > 8) { _mc.font = `bold ${f}px Arial, Helvetica, sans-serif`; if (_mc.measureText(text).width <= maxWpt) break; f -= 1; }
+  return f;
+}
+const COVER = { batch: { x: 487, y: 86, w: 166, h: 40 }, pill: { x: 662, y: 463, w: 293, h: 58 } };  // pt on the 960x540 slide
+function namePillCanvas() {
+  const S = 4, w = COVER.pill.w * S, h = COVER.pill.h * S, r = h / 2, b = 3 * S / 2;
+  const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+  x.beginPath(); x.moveTo(r, b); x.lineTo(w - r, b); x.arc(w - r, h / 2, r - b, -Math.PI / 2, Math.PI / 2); x.lineTo(r, h - b); x.arc(r, h / 2, r - b, Math.PI / 2, Math.PI * 1.5); x.closePath();
+  x.fillStyle = '#e5611b'; x.fill(); x.lineWidth = b * 1.3; x.strokeStyle = '#ffffff'; x.stroke();
+  return c;
+}
 const A = (n) => `assets/${n}`;
 async function asDataUrl(path) {
   const b = await (await fetch(path)).blob();
@@ -181,6 +197,13 @@ async function makePptx(subject, from, to, chapter, test, fmt) {
   s.addText(subject, { x: pt(px(545)), y: pt(px(215)), w: pt(px(200)), h: pt(px(60)), align: 'center', valign: 'middle', fontFace: 'Arial', bold: true, fontSize: 30, color: 'FFFFFF' });
   s.addText([{ text: chapter || '', options: { fontSize: 22, color: 'FFFFFF', bold: true, breakLine: true } }, { text: test || '', options: { fontSize: 15, color: 'FFFF50', bold: true } }],
     { x: pt(px(40)), y: pt(px(342)), w: pt(px(850)), h: pt(px(120)), align: 'center', valign: 'middle', fontFace: 'Arial' });
+  const batch = $('batch').value.trim(), faculty = $('faculty').value.trim();
+  if (batch) s.addText(batch, { x: pt(COVER.batch.x), y: pt(COVER.batch.y), w: pt(COVER.batch.w), h: pt(COVER.batch.h), align: 'center', valign: 'middle', fontFace: 'Arial', bold: true, fontSize: fitPt(batch, 28, COVER.batch.w - 6), color: 'FFFFFF', margin: 0 });
+  if (faculty) {
+    const P0 = COVER.pill, txt = 'By – ' + faculty;
+    s.addImage({ data: namePillCanvas().toDataURL('image/png'), x: pt(P0.x), y: pt(P0.y), w: pt(P0.w), h: pt(P0.h) });
+    s.addText(txt, { x: pt(P0.x), y: pt(P0.y), w: pt(P0.w), h: pt(P0.h), align: 'center', valign: 'middle', fontFace: 'Arial', bold: true, fontSize: fitPt(txt, 24, P0.w - 40), color: 'FFFFFF', margin: 0 });
+  }
   full('goal');
   for (let n = from; n <= to; n++) {
     const c = crops[n]; if (!c) continue;
@@ -236,6 +259,15 @@ async function makePdfFile(subject, from, to, chapter, test, fileName) {
   cl.forEach((l) => { ctx.fillText(l, bx, y + lh1 / 2); y += lh1; });
   ctx.font = 'bold 30px Arial, Helvetica, sans-serif'; ctx.fillStyle = '#ffff50';
   tl.forEach((l) => { ctx.fillText(l, bx, y + lh2 / 2); y += lh2; });
+  const batch = $('batch').value.trim(), faculty = $('faculty').value.trim();
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  if (batch) { ctx.font = `bold ${fitPt(batch, 28, COVER.batch.w - 6) * K}px Arial, Helvetica, sans-serif`; ctx.fillText(batch, (COVER.batch.x + COVER.batch.w / 2) * K, (COVER.batch.y + COVER.batch.h / 2) * K); }
+  if (faculty) {
+    const P0 = COVER.pill, txt = 'By – ' + faculty;
+    ctx.drawImage(namePillCanvas(), P0.x * K, P0.y * K, P0.w * K, P0.h * K);
+    ctx.font = `bold ${fitPt(txt, 24, P0.w - 40) * K}px Arial, Helvetica, sans-serif`; ctx.fillStyle = '#fff';
+    ctx.fillText(txt, (P0.x + P0.w / 2) * K, (P0.y + P0.h / 2) * K);
+  }
   pages.push(await toJpeg(cv));
 
   await full('goal');
