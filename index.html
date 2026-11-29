@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="hi">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -38,21 +38,21 @@ button:disabled{background:#3a3a44;color:#888;cursor:not-allowed}
 <body>
 <div class="wrap">
   <h1>PPT <span>Maker</span></h1>
-  <p class="sub">Question paper PDF डालो, subject चुनो, Test Discussion PPT तैयार। सब कुछ आपके browser में होता है, PDF कहीं upload नहीं होती।</p>
+  <p class="sub">Upload a question paper PDF, pick the subjects, and get a Test Discussion PPT. Everything runs in your browser; your PDF is never uploaded anywhere.</p>
 
   <div class="card">
     <h2>1. Question paper (PDF)</h2>
-    <div id="drop"><b>PDF यहाँ drop करो</b> या click करके चुनो
+    <div id="drop"><b>Drop your PDF here</b> or click to choose
       <div id="fname"></div>
     </div>
     <input id="file" type="file" accept="application/pdf" hidden>
-    <div class="hint">NEET jaisa 2-column paper (Physics, Chemistry, Botany, Zoology) support hota hai.</div>
+    <div class="hint">2-column papers such as NEET (Physics, Chemistry, Botany, Zoology) are supported.</div>
   </div>
 
   <div class="card">
-    <h2>2. Subjects aur question range</h2>
+    <h2>2. Subjects and question range</h2>
     <table id="subjects"></table>
-    <div class="hint">Paper scan hone ke baad range apne aap bhar jaati hai (180 → NEET, 75/90 → JEE). Zarurat ho to badal lo. Chapter name PPT ke cover pe jaayega.</div>
+    <div class="hint">After the paper is scanned, the ranges fill in automatically (180 → NEET, 75/90 → JEE). Edit them if needed. The chapter name appears on the PPT cover.</div>
   </div>
 
   <div class="card">
@@ -61,7 +61,7 @@ button:disabled{background:#3a3a44;color:#888;cursor:not-allowed}
     <input id="test" type="text" placeholder="MS-02_22-Nov-2026_ROI Pro Max Achievers 2.0_Class Dropper_Ph-7">
   </div>
 
-  <button id="go" disabled>PPT banao</button>
+  <button id="go" disabled>Create PPT</button>
   <div class="bar" id="bar"><i id="barfill"></i></div>
   <div id="status"></div>
 </div>

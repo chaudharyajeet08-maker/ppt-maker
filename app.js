@@ -49,20 +49,20 @@ function autoRanges(N) {
 async function loadFile(file) {
   $('fname').textContent = file.name;
   $('go').disabled = true; cropsReady = false; crops = {}; found = [];
-  setStatus('Paper scan ho raha hai...');
+  setStatus('Scanning the paper...');
   setBar(0);
   try {
     const buf = await file.arrayBuffer();
     pdf = await pdfjs.getDocument({ data: buf }).promise;
     found = await scanQuestions(pdf);
-    if (!found.length) { setStatus('Is PDF me questions detect nahi hue. 2-column numbered paper chahiye ("1.", "2." ...).', 'err'); return; }
+    if (!found.length) { setStatus('No questions were detected in this PDF. A 2-column numbered paper ("1.", "2." ...) is required.', 'err'); return; }
     autoRanges(found.length);
     const stop = found.length + 1;
-    setStatus(`${found.length} questions mile (${pdf.numPages} pages).` + (found.length < 20 ? `\nQ${stop} nahi mila, scan yahin ruka. Check kar lena.` : ''), found.length < 20 ? 'warn' : '');
+    setStatus(`Found ${found.length} questions (${pdf.numPages} pages).` + (found.length < 20 ? `\nQ${stop} was not found and the scan stopped here. Please check.` : ''), found.length < 20 ? 'warn' : '');
     $('go').disabled = false;
     if (!$('test').value) $('test').value = file.name.replace(/\.pdf$/i, '').replace(/^[0-9a-f]{8}-/, '').replace(/_/g, ' ').slice(0, 90);
     $('bar').style.display = 'none';
-  } catch (e) { console.error(e); setStatus('PDF padh nahi paaye: ' + e.message, 'err'); }
+  } catch (e) { console.error(e); setStatus('Could not read the PDF: ' + e.message, 'err'); }
 }
 
 async function scanQuestions(pdf) {
@@ -200,25 +200,25 @@ $('go').onclick = async () => {
     from: +q(`.from[data-s=${s}]`)[0].value, to: +q(`.to[data-s=${s}]`)[0].value,
     chap: q(`.chap[data-s=${s}]`)[0].value.trim(),
   })).filter((r) => r.on && r.from && r.to && r.to >= r.from);
-  if (!rows.length) { setStatus('Kam se kam ek subject select karo (range ke saath).', 'warn'); return; }
+  if (!rows.length) { setStatus('Select at least one subject (with a question range).', 'warn'); return; }
   $('go').disabled = true;
   try {
     if (!assets) {
-      setStatus('Template load ho raha hai...');
+      setStatus('Loading template...');
       assets = {};
       for (const [k, f] of Object.entries({ cover: 'cover.jpg', goal: 'goal.jpg', homework: 'homework.jpg', next: 'next.jpg', road: 'road.jpg', books: 'books.jpg', thanks: 'thanks.jpg', pill: 'pill.png', logo: 'logo.png' })) assets[k] = await asDataUrl(A(f));
     }
     if (!cropsReady) {
-      setStatus('Questions crop ho rahe hain...');
+      setStatus('Cropping questions...');
       await buildCrops((p) => setBar(0.5 + p * 0.4));
     }
     let i = 0;
     for (const r of rows) {
-      setStatus(`${r.s} ki PPT ban rahi hai...`); setBar(0.9 + 0.1 * (i / rows.length));
+      setStatus(`Building the ${r.s} PPT...`); setBar(0.9 + 0.1 * (i / rows.length));
       await makePptx(r.s, r.from, Math.min(r.to, found.length), r.chap, $('test').value.trim());
       i++;
     }
-    setBar(1); setStatus(`Ho gaya! ${rows.length} PPT download ho gayi.`);
+    setBar(1); setStatus(`Done! ${rows.length} PPT file(s) downloaded.`);
   } catch (e) { console.error(e); setStatus('Error: ' + e.message, 'err'); }
   $('go').disabled = false;
 };
