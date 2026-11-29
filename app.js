@@ -168,7 +168,7 @@ async function asDataUrl(path) {
 }
 const pt = (v) => v / 72;                // pt -> inches
 
-async function makePptx(subject, from, to, chapter, test, teacher) {
+async function makePptx(subject, from, to, chapter, test) {
   const P = new PptxGenJS();
   P.defineLayout({ name: 'W', width: 960 / 72, height: 540 / 72 }); P.layout = 'W';
   const full = (key) => { const s = P.addSlide(); s.background = { color: '000000' }; s.addImage({ data: assets[key], x: 0, y: 0, w: 960 / 72, h: 540 / 72 }); return s; };
@@ -178,7 +178,6 @@ async function makePptx(subject, from, to, chapter, test, teacher) {
   s.addText(subject, { x: pt(px(545)), y: pt(px(215)), w: pt(px(200)), h: pt(px(60)), align: 'center', valign: 'middle', fontFace: 'Arial', bold: true, fontSize: 30, color: 'FFFFFF' });
   s.addText([{ text: chapter || '', options: { fontSize: 22, color: 'FFFFFF', bold: true, breakLine: true } }, { text: test || '', options: { fontSize: 15, color: 'FFFF50', bold: true } }],
     { x: pt(px(40)), y: pt(px(342)), w: pt(px(850)), h: pt(px(120)), align: 'center', valign: 'middle', fontFace: 'Arial' });
-  s.addText('By – ' + (teacher || ''), { x: pt(px(925)), y: pt(px(652)), w: pt(px(400)), h: pt(px(70)), align: 'center', valign: 'middle', fontFace: 'Arial', bold: true, fontSize: 26, color: 'FFFFFF' });
   full('goal');
   for (let n = from; n <= to; n++) {
     const c = crops[n]; if (!c) continue;
@@ -216,7 +215,7 @@ $('go').onclick = async () => {
     let i = 0;
     for (const r of rows) {
       setStatus(`${r.s} ki PPT ban rahi hai...`); setBar(0.9 + 0.1 * (i / rows.length));
-      await makePptx(r.s, r.from, Math.min(r.to, found.length), r.chap, $('test').value.trim(), $('teacher').value.trim());
+      await makePptx(r.s, r.from, Math.min(r.to, found.length), r.chap, $('test').value.trim());
       i++;
     }
     setBar(1); setStatus(`Ho gaya! ${rows.length} PPT download ho gayi.`);
