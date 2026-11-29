@@ -167,7 +167,7 @@ async function buildCrops(onProg) {
     const vp = page.getViewport({ scale: 1 }); const W = vp.width, H = vp.height;
     const tc = await page.getTextContent();
     const items = tc.items.filter((it) => it.str.trim() && !/^[■\s]+$/.test(it.str) && !/SPACE FOR ROUGH/i.test(it.str))
-      .map((it) => ({ x: it.transform[4], w: it.width || 0, top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }))
+      .map((it) => ({ x: it.transform[4], s: it.str, w: it.width || 0, top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }))
       .filter((it) => it.top < H * FOOT);
     const rough = tc.items.filter((it) => /SPACE FOR ROUGH/i.test(it.str)).map((it) => H - it.transform[5] - (it.height || 10));
     const lv = page.getViewport({ scale: R });
@@ -175,6 +175,12 @@ async function buildCrops(onProg) {
     pctx.fillStyle = '#fff'; pctx.fillRect(0, 0, probe.width, probe.height);
     await page.render({ canvasContext: pctx, viewport: lv }).promise;
     const img = pctx.getImageData(0, 0, probe.width, probe.height);
+    let bannerBottom = 0;                                       // bottom (pt) of a solid dark banner bar near the top, if any
+    for (let y = 0; y < Math.floor(img.height * 0.35); y++) {
+      let n = 0; const xa = Math.floor(img.width * 0.05), xb = Math.floor(img.width * 0.95);
+      for (let x = xa; x < xb; x++) { const k = (y * img.width + x) * 4; if (img.data[k] * 0.299 + img.data[k + 1] * 0.587 + img.data[k + 2] * 0.114 < 110) n++; }
+      if (n / (xb - xa) >= 0.7) bannerBottom = (y + 1) / R;
+    }
     const rules = removeRules(img);
     const rx = rules.v.map((v) => v / R), ry = rules.h.map((v) => v / R);   // rule positions in pt
     for (const col of [0, 1]) {
@@ -189,7 +195,7 @@ async function buildCrops(onProg) {
       let left = tMin - 8, right = x1;                          // crop window: the text's own edges, but never across a frame/divider line
       const lr = rx.filter((r) => r < tMin - 1 && r > tMin - 24).pop(); if (lr != null) left = Math.max(left, lr + 3);
       const rr = rx.filter((r) => r > tMax + 1 && r < x1 + 14)[0]; if (rr != null) right = Math.min(right, rr - 3);
-      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, left, right,
+      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, bannerBottom, left, right,
         starts: found.filter((f) => f.page === p && f.col === col).sort((a, b) => a.top - b.top) });
     }
     page.cleanup();
@@ -205,26 +211,31 @@ async function buildCrops(onProg) {
     }
     return Math.max(last, ...b.inCol.filter((i) => i.top >= fromTop && i.bot < limit).map((i) => i.bot));
   };
-  const maxBot = Math.max(...blocks.map((b) => colBot(b, T0)), 0);
+  const maxBot = Math.max(...blocks.map((b) => colBot(b, b.starts.length ? b.starts[0].top : T0)), 0);
 
   // work out which slice(s) of which block belong to each question
   const segs = {};                      // n -> [{bi, y0, y1, first}]
   const add = (n, bi, y0, y1, first) => (segs[n] ||= []).push({ bi, y0, y1, first });
-  let cur = null, curFull = false;      // question we are inside, and did it run to the bottom of its column?
+  let cur = null, curFull = false, curDone = false;   // question we are inside / ran to the bottom of its column? / already has its options?
+  const hasOpts = (b, y0, y1) => {
+    const t = b.inCol.filter((i) => i.top >= y0 - 2 && i.bot <= y1 + 2).map((i) => i.s).join(' ');
+    return /\(\s*(1|A)\s*\)/.test(t) && /\(\s*(4|D)\s*\)/.test(t);
+  };
   blocks.forEach((b, bi) => {
     const s = b.starts;
+    const yTop = Math.max(T0 - 4, b.bannerBottom ? b.bannerBottom + 3 : 0);   // never start inside a page banner
     if (!s.length) {                    // a column with no new question: pure continuation (or unrelated page)
-      if (cur && curFull && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= T0 - 6)) {
-        const bot = colBot(b, T0 - 6);
-        add(cur, bi, T0 - 4, Math.min(b.H * FOOT, bot + 6), false);
-        curFull = bot >= maxBot - 25;
+      if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= yTop - 2)) {
+        const bot = colBot(b, yTop - 2), y1 = Math.min(b.H * FOOT, bot + 6);
+        add(cur, bi, yTop, y1, false);
+        curFull = bot >= maxBot - 25; curDone = hasOpts(b, yTop, y1);
       } else curFull = false;
       return;
     }
-    if (cur && curFull && b.inCol.some((i) => i.top >= T0 - 6 && i.bot < s[0].top - 2)) add(cur, bi, T0 - 4, s[0].top - 4, false);
+    if (cur && curFull && !curDone && b.inCol.some((i) => i.top >= yTop - 2 && i.bot < s[0].top - 2)) add(cur, bi, yTop, s[0].top - 4, false);
     s.forEach((f, i) => add(f.n, bi, f.top - 4, i + 1 < s.length ? s[i + 1].top - 4 : Math.min(b.H * FOOT, colBot(b, f.top) + 6), true));
-    const last = s[s.length - 1];
-    cur = last.n; curFull = colBot(b, last.top) >= maxBot - 25;
+    const last = s[s.length - 1], lastSeg = segs[last.n][segs[last.n].length - 1];
+    cur = last.n; curFull = colBot(b, last.top) >= maxBot - 25; curDone = hasOpts(b, lastSeg.y0, lastSeg.y1);
   });
 
   // pass 2: render each needed page once and cut the slices
