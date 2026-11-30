@@ -174,12 +174,23 @@ async function buildCrops(onProg) {
     pctx.fillStyle = '#fff'; pctx.fillRect(0, 0, probe.width, probe.height);
     await page.render({ canvasContext: pctx, viewport: lv }).promise;
     const img = pctx.getImageData(0, 0, probe.width, probe.height);
-    let bannerBottom = 0;                                       // bottom (pt) of a solid dark banner bar near the top, if any
-    for (let y = 0; y < Math.floor(img.height * 0.35); y++) {
-      let n = 0; const xa = Math.floor(img.width * 0.05), xb = Math.floor(img.width * 0.95);
-      for (let x = xa; x < xb; x++) { const k = (y * img.width + x) * 4; if (img.data[k] * 0.299 + img.data[k + 1] * 0.587 + img.data[k + 2] * 0.114 < 110) n++; }
-      if (n / (xb - xa) >= 0.7) bannerBottom = (y + 1) / R;
-    }
+    // Solid dark bars (section banners such as "SECTION-II (MATHEMATICS)") anywhere on the page, found per column.
+    // Detected before removeRules, which would wipe them as thick rules. They are never part of a question.
+    const bandsByCol = [0, 1].map((col) => {
+      const xa = Math.floor((col === 0 ? 0.037 : 0.514) * W * R), xb = Math.floor((col === 0 ? 0.492 : 0.971) * W * R);
+      const bands = []; let start = -1;
+      for (let y = 0; y <= img.height; y++) {
+        let dark = false;
+        if (y < img.height) {
+          let n = 0;
+          for (let x = xa; x < xb; x++) { const k = (y * img.width + x) * 4; if (img.data[k] * 0.299 + img.data[k + 1] * 0.587 + img.data[k + 2] * 0.114 < 110) n++; }
+          dark = n / (xb - xa) >= 0.7;
+        }
+        if (dark && start < 0) start = y;
+        else if (!dark && start >= 0) { if ((y - start) / R >= 8) bands.push({ top: start / R, bot: y / R }); start = -1; }
+      }
+      return bands;
+    });
     const rules = removeRules(img);
     const rx = rules.v.map((v) => v / R), ry = rules.h.map((v) => v / R);   // rule positions in pt
     // lowest point a question may reach: the page frame's bottom line if there is one (a figure may run right down to it),
@@ -211,7 +222,7 @@ async function buildCrops(onProg) {
       let left = tMin - 8, right = x1;                          // crop window: the text's own edges, but never across a frame/divider line
       const lr = rx.filter((r) => r < tMin - 1 && r > tMin - 24).pop(); if (lr != null) left = Math.max(left, lr + 3);
       const rr = rx.filter((r) => r > tMax + 1 && r < x1 + 14)[0]; if (rr != null) right = Math.min(right, rr - 3);
-      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, bannerBottom, bottomLimit: softLimit, left, right,
+      blocks.push({ p, col, W, H, x0, x1, inCol, ink, rough, ry, bands: bandsByCol[col], bottomLimit: softLimit, left, right,
         starts: found.filter((f) => f.page === p && f.col === col).sort((a, b) => a.top - b.top) });
     }
     page.cleanup();
@@ -219,7 +230,10 @@ async function buildCrops(onProg) {
   // Section headings ("Single Correct Type Questions", "SECTION-II" ...) are never part of a question.
   const DECOR = /(\bsection\b|type\s+questions?|correct\s+type|numerical\s+(value\s+)?(type|questions?)|integer\s+type|single\s+correct|multiple\s+correct)/i;
   // where a question that starts at `top` may begin: just above its first line, but never inside the line above it
-  const startEdge = (b, f) => f.top - 4;
+  const startEdge = (b, f) => {
+    const bd = b.bands.filter((x) => x.bot <= f.top + 2 && x.bot > f.top - 8)[0];      // a banner right above the question
+    return Math.max(f.top - 4, bd ? bd.bot + 2 : -Infinity);
+  };
   // Lines just above a question that are NOT part of it: heading-like text at the left margin
   // (e.g. "Single Correct Type Questions"). They are erased from the crop where they sit, so tall maths on the
   // question's own first line (fraction numerators, superscripts) is never touched. Big watermark letters are ignored.
@@ -227,13 +241,15 @@ async function buildCrops(onProg) {
   // where a question may end before the next one at `next`: before any heading that sits between them
   const endEdge = (b, top, next) => {
     const hd = b.inCol.filter((i) => DECOR.test(i.s) && i.top > top && i.top < next).map((i) => i.top).sort((x, y) => x - y)[0];
-    return Math.min(next - 4, hd != null ? hd - 2 : Infinity);
+    const bd = b.bands.filter((x) => x.top > top + 4 && x.top < next)[0];               // a banner between the two questions
+    return Math.min(next - 4, hd != null ? hd - 2 : Infinity, bd ? bd.top - 2 : Infinity);
   };
   // lowest point of text OR figure that belongs to the block, going down from fromTop (stops at a big blank band)
   const colBot = (b, fromTop) => {
     const ro = b.rough.filter((t) => t > fromTop).sort((a, c) => a - c)[0];
     const fr = b.ry.filter((y) => y > fromTop + 8)[0];                     // frame bottom line: nothing below it belongs to the question
-    const limit = Math.min(b.bottomLimit, ro != null ? ro - 2 : Infinity, fr != null ? fr - 2 : Infinity);
+    const bn = b.bands.filter((x) => x.top > fromTop + 4)[0];               // a banner below: the question ends above it
+    const limit = Math.min(b.bottomLimit, ro != null ? ro - 2 : Infinity, fr != null ? fr - 2 : Infinity, bn ? bn.top - 1 : Infinity);
     let last = fromTop + 20, gap = 0;
     for (let r = Math.floor(fromTop * R); r < Math.min(b.ink.length, Math.floor(limit * R)); r++) {
       if (b.ink[r]) { last = r / R; gap = 0; } else if (++gap > GAP_PT * R) break;
@@ -250,19 +266,31 @@ async function buildCrops(onProg) {
     const t = b.inCol.filter((i) => i.top >= y0 - 2 && i.bot <= y1 + 2).map((i) => i.s).join(' ');
     return /\(\s*(1|A)\s*\)/.test(t) && /\(\s*(4|D)\s*\)/.test(t);
   };
+  // part of a column above its first question (or the whole column) that can continue the previous question:
+  // skips banners - content above a banner stays, content below a banner is used when nothing precedes it
+  const contRange = (b, y0, endY) => {
+    let top = y0, bot = endY;
+    for (const bd of b.bands.filter((x) => x.bot > top && x.top < bot).sort((p, q) => p.top - q.top)) {
+      const above = b.inCol.some((i) => i.top >= top - 2 && i.bot <= bd.top + 2 && !DECOR.test(i.s));
+      if (above) { bot = bd.top - 2; break; }
+      top = bd.bot + 3;
+    }
+    return [top, bot];
+  };
   blocks.forEach((b, bi) => {
     const s = b.starts;
-    const yTop = Math.max(T0 - 4, b.bannerBottom ? b.bannerBottom + 3 : 0);   // never start inside a page banner
     if (!s.length) {                    // a column with no new question: pure continuation (or unrelated page)
-      if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= yTop - 2 && !DECOR.test(i.s))) {
-        const bot = colBot(b, yTop - 2), y1 = Math.min(b.bottomLimit, bot + 6);
-        add(cur, bi, yTop, y1, false);
-        curFull = bot >= maxBot - 25; curDone = hasOpts(b, yTop, y1);
+      const [cy0, cy1] = contRange(b, T0 - 4, b.bottomLimit);
+      if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= cy0 - 2 && i.bot <= cy1 + 2 && !DECOR.test(i.s))) {
+        const bot = colBot(b, cy0 - 2), y1 = Math.min(cy1, bot + 6);
+        add(cur, bi, cy0, y1, false);
+        curFull = bot >= maxBot - 25; curDone = hasOpts(b, cy0, y1);
       } else curFull = false;
       return;
     }
-    const contAbove = b.inCol.filter((i) => i.top >= yTop - 2 && i.bot < s[0].top - 2 && !DECOR.test(i.s));
-    if (cur && curFull && !curDone && contAbove.length) add(cur, bi, yTop, Math.min(s[0].top - 4, Math.max(...contAbove.map((i) => i.bot)) + 4), false);
+    const [cy0, cy1] = contRange(b, T0 - 4, s[0].top - 4);
+    const contAbove = b.inCol.filter((i) => i.top >= cy0 - 2 && i.bot < cy1 + 2 && !DECOR.test(i.s));
+    if (cur && curFull && !curDone && contAbove.length) add(cur, bi, cy0, Math.min(cy1, Math.max(...contAbove.map((i) => i.bot)) + 4), false);
     s.forEach((f, i) => add(f.n, bi, startEdge(b, f), i + 1 < s.length ? endEdge(b, f.top, s[i + 1].top) : Math.min(b.bottomLimit, colBot(b, f.top) + 6), true, f));
     const last = s[s.length - 1], lastSeg = segs[last.n][segs[last.n].length - 1];
     cur = last.n; curFull = colBot(b, last.top) >= maxBot - 25; curDone = hasOpts(b, lastSeg.y0, lastSeg.y1);
