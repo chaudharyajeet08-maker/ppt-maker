@@ -1,7 +1,7 @@
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 
-const SUBJECTS = ['Physics', 'Chemistry', 'Botany', 'Zoology', 'Maths'];
+const SUBJECTS = ['Physics', 'Chemistry', 'Biology', 'Botany', 'Zoology', 'Maths'];
 // phones/tablets have far less memory per tab (Safari fails with "I/O read operation failed"), so render a little smaller there
 const SMALL_DEVICE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/i.test(navigator.platform));
 const SCALE = SMALL_DEVICE ? 3 : 4;   // render scale (~290 dpi on desktop, ~215 dpi on phones)
@@ -58,7 +58,13 @@ async function loadFile(file) {
     pdf = await pdfjs.getDocument({ data: buf }).promise;
     found = await scanQuestions(pdf);
     if (!found.length) { setStatus('No questions were detected in this PDF. A 2-column numbered paper ("1.", "2." ...) is required.', 'err'); return; }
-    autoRanges(found.length);
+    const detected = subjectRanges(found);      // from the paper's own subject headings when it has them
+    if (detected) {
+      SUBJECTS.forEach((sub) => {
+        const r = detected[sub];
+        q(`.from[data-s=${sub}]`)[0].value = r ? r[0] : ''; q(`.to[data-s=${sub}]`)[0].value = r ? r[1] : ''; q(`.ck[data-s=${sub}]`)[0].checked = !!r;
+      });
+    } else autoRanges(found.length);
     const stop = found.length + 1;
     setStatus(`Found ${found.length} questions (${pdf.numPages} pages).` + (found.length < 20 ? `\nQ${stop} was not found and the scan stopped here. Please check.` : ''), found.length < 20 ? 'warn' : '');
     $('go').disabled = false;
@@ -69,15 +75,18 @@ async function loadFile(file) {
 
 // A page can be split by full-width section banners ("SECTION-II (CHEMISTRY)"): above and below a banner the page is
 // laid out again in two columns. So the reading order is: zone by zone, and inside a zone left column, then right column.
-function bannerTops(items, H) {      // items: {str, y, h}; returns the y (pt from page top) of each banner, top to bottom
-  const t = items.filter((it) => /^\s*SECTION\b/.test(it.str)).map((it) => H - it.y - it.h).sort((p, q) => p - q);
+// A page is also split by a centred subject heading ("CHEMISTRY") that has questions above and below it.
+const SUBJECT_HEAD = /\b(PHYSICS|CHEMISTRY|BIOLOGY|BOTANY|ZOOLOGY|MATHEMATICS|MATHS)\b/;
+function bannerTops(items, H, W) {   // items: {str, x, w, y, h}; returns the y (pt from page top) of each banner/heading, top to bottom
+  const isBanner = (it) => /^\s*SECTION\b/.test(it.str) || (it.str.length < 40 && SUBJECT_HEAD.test(it.str) && Math.abs(it.x + it.w / 2 - W / 2) < W * 0.12);
+  const t = items.filter(isBanner).map((it) => H - it.y - it.h).sort((p, q) => p - q);
   const out = []; t.forEach((v) => { if (!out.length || v - out[out.length - 1] > 6) out.push(v); });
   return out;
 }
 const zoneOf = (tops, y) => tops.filter((t) => t < y - 2).length;   // how many banners lie above y
 
 async function scanQuestions(pdf) {
-  let expected = 1; const out = [];
+  let expected = 1; const out = []; const headings = [];
   for (let p = 1; p <= pdf.numPages; p++) {
     setBar(p / pdf.numPages * 0.5);
     const page = await pdf.getPage(p);
@@ -85,7 +94,13 @@ async function scanQuestions(pdf) {
     const tc = await page.getTextContent();
     const cands = [];
     const its = tc.items.filter((it) => it.str !== '').map((it) => ({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width, h: it.height || 10 }));
-    const bt = bannerTops(its, H);
+    const bt = bannerTops(its, H, W);
+    for (const it of its) {                 // upper-case subject headings: "BIOLOGY", "SECTION-I (PHYSICS)", "MATHEMATICS" ...
+      const m = it.str.length < 40 && /\b(PHYSICS|CHEMISTRY|BIOLOGY|BOTANY|ZOOLOGY|MATHEMATICS|MATHS)\b/.exec(it.str);
+      if (!m) continue;
+      const top = H - it.y - it.h, near = bt.findIndex((t) => Math.abs(t - top) <= 8);   // on the banner line itself -> applies below it
+      headings.push({ sub: m[1], page: p, zone: near >= 0 ? near + 1 : zoneOf(bt, top), top });
+    }
     for (const col of [0, 1]) {
       const inCol = its.filter((it) => (col === 0 ? it.x < W * 0.5 : it.x >= W * 0.5));
       const lines = {};
@@ -111,12 +126,30 @@ async function scanQuestions(pdf) {
     }
     cands.sort((a, b) => a.zone - b.zone || a.col - b.col || a.top - b.top);
     for (const c of cands) {
-      if (c.n === 1 && expected > 1 && out.length < 30) { out.length = 0; expected = 1; } // instructions page restart
+      // the numbered general instructions on page 1 look like questions 1..8: forget them when the real Q1 appears on a later page
+      if (c.n === 1 && expected > 1 && out.length < 30 && out[out.length - 1].page < c.page) { out.length = 0; expected = 1; }
       if (c.n === expected) { out.push(c); expected++; }
     }
     page.cleanup();
   }
+  out.headings = headings;
   return out;
+}
+
+const SUBJECT_OF = { PHYSICS: 'Physics', CHEMISTRY: 'Chemistry', BIOLOGY: 'Biology', BOTANY: 'Botany', ZOOLOGY: 'Zoology', MATHEMATICS: 'Maths', MATHS: 'Maths' };
+// Each question belongs to the latest subject heading above it (in reading order). Returns {Subject: [firstQ, lastQ]},
+// or null when the headings do not account for (almost) every question.
+function subjectRanges(list) {
+  const hs = (list.headings || []).map((h) => ({ ...h, k: h.page * 1e6 + h.zone * 1e4 + h.top })).sort((a, b) => a.k - b.k);
+  const map = {}; let assigned = 0;
+  list.forEach((f) => {
+    const fk = f.page * 1e6 + f.zone * 1e4 + f.top;
+    const h = hs.filter((x) => x.k <= fk).pop();
+    if (!h) return;
+    const sub = SUBJECT_OF[h.sub]; assigned++;
+    const r = (map[sub] ||= [f.n, f.n]); r[0] = Math.min(r[0], f.n); r[1] = Math.max(r[1], f.n);
+  });
+  return assigned >= list.length * 0.9 && Object.keys(map).length ? map : null;
 }
 
 // ---------- Crop ----------
@@ -228,7 +261,7 @@ async function buildCrops(onProg) {
     }
     const softLimit = Math.max(bottomLimit, ...items.map((i) => i.bot)) + 1;
     // zones of this page: the stretches between section banners (a banner's exact rows come from the dark bars found above)
-    const bt = bannerTops(tc.items.map((it) => ({ str: it.str, y: it.transform[5], h: it.height || 10 })), H);
+    const bt = bannerTops(tc.items.map((it) => ({ str: it.str, x: it.transform[4], w: it.width || 0, y: it.transform[5], h: it.height || 10 })), H, W);
     const allBands = [...bandsByCol[0], ...bandsByCol[1]];
     const zones = []; let zprev = 0;
     bt.forEach((t) => {
