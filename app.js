@@ -2,7 +2,9 @@ import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 
 const SUBJECTS = ['Physics', 'Chemistry', 'Botany', 'Zoology', 'Maths'];
-const SCALE = 4;            // render scale (~290 dpi)
+// phones/tablets have far less memory per tab (Safari fails with "I/O read operation failed"), so render a little smaller there
+const SMALL_DEVICE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/i.test(navigator.platform));
+const SCALE = SMALL_DEVICE ? 3 : 4;   // render scale (~290 dpi on desktop, ~215 dpi on phones)
 const $ = (id) => document.getElementById(id);
 
 let pdf = null;             // loaded pdf
@@ -436,8 +438,10 @@ function qLayout(c) {
 }
 const A = (n) => `assets/${n}`;
 async function asDataUrl(path) {
-  const b = await (await fetch(path)).blob();
-  return await new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
+  const buf = new Uint8Array(await (await fetch(path)).arrayBuffer());   // no Blob/FileReader: those can fail on phones
+  let bin = '';
+  for (let k = 0; k < buf.length; k += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(k, k + 0x8000));
+  return `data:${/\.png$/i.test(path) ? 'image/png' : 'image/jpeg'};base64,${btoa(bin)}`;
 }
 const pt = (v) => v / 72;                // pt -> inches
 
@@ -477,7 +481,12 @@ async function makePptx(subject, from, to, chapter, test, fmt) {
 
 // ---------- PDF (same slides, drawn on canvas, embedded as JPEG pages) ----------
 const loadImg = (url) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
-const toJpeg = async (cv) => new Uint8Array(await (await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.9))).arrayBuffer());
+const toJpeg = async (cv) => {            // toDataURL, not toBlob: reading a canvas Blob back can fail on phones under memory pressure
+  const d = cv.toDataURL('image/jpeg', 0.9), bin = atob(d.slice(d.indexOf(',') + 1)), u = new Uint8Array(bin.length);
+  for (let k = 0; k < bin.length; k++) u[k] = bin.charCodeAt(k);
+  return u;
+};
+let tmplImgs = null;                       // decoded template images, shared by every subject
 
 function wrapLines(ctx, text, maxW) {
   const out = []; let line = '';
@@ -493,7 +502,8 @@ async function makePdfFile(subject, from, to, chapter, test, fileName) {
   const W = 1920, H = 1080, K = 2;               // 1 pt on the 960x540 slide = 2 px here
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const ctx = cv.getContext('2d');
-  const im = {}; for (const k of Object.keys(assets)) im[k] = await loadImg(assets[k]);
+  if (!tmplImgs) { tmplImgs = {}; for (const k of Object.keys(assets)) tmplImgs[k] = await loadImg(assets[k]); }
+  const im = tmplImgs;
   const pages = [];
   const full = async (key) => { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.drawImage(im[key], 0, 0, W, H); pages.push(await toJpeg(cv)); };
 
@@ -558,7 +568,8 @@ async function makePdfFile(subject, from, to, chapter, test, fileName) {
   push(`trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
   const url = URL.createObjectURL(new Blob(parts, { type: 'application/pdf' }));
   const a = document.createElement('a'); a.href = url; a.download = fileName; document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  cv.width = cv.height = 0;                // hand the canvas memory back before the next subject
 }
 
 let assets = null;
@@ -582,13 +593,24 @@ $('go').onclick = async () => {
       setStatus('Cropping questions...');
       await buildCrops((p) => setBar(0.5 + p * 0.4));
     }
-    let i = 0;
+    let i = 0, ok = 0; const failed = [];
     for (const r of rows) {
       setStatus(`Building the ${r.s} ${label}...`); setBar(0.9 + 0.1 * (i / rows.length));
-      await makePptx(r.s, r.from, Math.min(r.to, found.length), r.chap, $('test').value.trim(), fmt);
+      for (let tries = 1; ; tries++) {
+        try { await makePptx(r.s, r.from, Math.min(r.to, found.length), r.chap, $('test').value.trim(), fmt); ok++; break; }
+        catch (e) {
+          console.error(e);
+          if (tries >= 2) { failed.push(`${r.s} (${e.message})`); break; }
+          setStatus(`${r.s} hit a problem (${e.message}). Trying once more...`, 'warn');
+          await new Promise((res) => setTimeout(res, 1200));   // give a phone's memory a moment to recover
+        }
+      }
+      await new Promise((res) => setTimeout(res, 400));
       i++;
     }
-    setBar(1); setStatus(`Done! ${rows.length * (fmt === 'both' ? 2 : 1)} file(s) downloaded (${label}).`);
+    setBar(1);
+    if (!failed.length) setStatus(`Done! ${ok * (fmt === 'both' ? 2 : 1)} file(s) downloaded (${label}).`);
+    else setStatus(`${ok ? `Done for ${ok} subject(s), but` : 'Nothing was created:'} these failed: ${failed.join('; ')}.\\nTry again for just those subjects (tick only them), or close other tabs/apps first.`, 'err');
   } catch (e) { console.error(e); setStatus('Error: ' + e.message, 'err'); }
   $('go').disabled = false;
 };
