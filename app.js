@@ -169,7 +169,8 @@ function removeRules(img) {
   const { data: d, width: w, height: h } = img;
   const dark = (i) => (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) < 205;
   const mask = new Uint8Array(w * h), PAD = 2, TOL = 3;
-  const minV = Math.round(h * 0.35), minHfar = Math.round(w * 0.6), minHnear = Math.round(w * 0.2);
+  // A page frame / column divider runs (nearly) the full height of the page; even a tall table's borders never get that long.
+  const minV = Math.round(h * 0.55), minHfar = Math.round(w * 0.6), minHnear = Math.round(w * 0.2);
   const vx = [], hy = [];
   const vruns = [];
   for (let x = 0; x < w; x++) {                               // vertical rules
@@ -284,7 +285,13 @@ async function buildCrops(onProg) {
         let left = tMin - 8, right = x1;                        // crop window: the text's own edges, but never across a frame/divider line
         const lr = rx.filter((r) => r < tMin - 1 && r > tMin - 24).pop(); if (lr != null) left = Math.max(left, lr + 3);
         const rr = rx.filter((r) => r > tMax + 1 && r < x1 + 14)[0]; if (rr != null) right = Math.min(right, rr - 3);
-        blocks.push({ p, col, zone: z, zoneTop: zTop, zoneBot: zBot, topRef: zTop > 0 ? zTop + 2 : T0 - 4, W, H, x0, x1, inCol, ink, rough, ry,
+        // text that overlaps this column but starts left of it / ends right of it is a page-wide line (running header, sub-title)
+        const spans = items.filter((it) => it.fs < 30 && it.w > 0 && it.x + it.w > x0 + 2 && it.x < x1 && (it.x < x0 - 4 || it.x + it.w > x1 + 6) && it.top >= zTop - 1 && it.top < zBot - 1);
+        // running page header: small print in the top strip of the page, alone on its line (sub/superscripts share a line with normal text)
+        const fsSorted = items.map((i) => i.fs).sort((m, n) => m - n), medFs = fsSorted[Math.floor(fsSorted.length / 2)] || 10;
+        const isSmall = (i) => i.fs < 0.8 * medFs;
+        const hdrBot = zTop === 0 ? Math.max(-Infinity, ...items.filter((i) => isSmall(i) && i.top < 0.15 * H && !items.some((o) => !isSmall(o) && Math.abs(o.base - i.base) <= 4)).map((i) => i.bot)) : -Infinity;
+        blocks.push({ p, col, zone: z, zoneTop: zTop, zoneBot: zBot, topRef: zTop > 0 ? zTop + 2 : T0 - 4, W, H, x0, x1, inCol, spans, hdrBot, ink, rough, ry,
           bands: bandsByCol[col].filter((bd) => bd.bot > zTop + 2 && bd.top < zBot - 2),
           bottomLimit: z === zones.length - 1 ? softLimit : Math.min(softLimit, zBot - 1), left, right, starts });
       }
@@ -344,13 +351,20 @@ async function buildCrops(onProg) {
     }
     return [top, bot];
   };
+  // where a continuation may start in a column: below any page-wide header line that sits above its first real line
+  // where a continuation may start in a column: below the page's running header and any page-wide line above its first real line
+  const contStart = (b) => {
+    const first = Math.min(Infinity, ...b.inCol.filter((i) => i.top >= b.topRef - 2 && !DECOR.test(i.s)).map((i) => i.top));
+    const hb = Math.max(-Infinity, ...b.spans.filter((i) => i.bot <= first + 2).map((i) => i.bot));
+    return Math.max(b.topRef, hb + 2, b.hdrBot + 2);
+  };
   let prevB = null;
   blocks.forEach((b, bi) => {
     const s = b.starts;
     if (prevB && prevB.p === b.p && prevB.zone !== b.zone) curFull = false;   // a question never runs on below a section banner
     prevB = b;
     if (!s.length) {                    // a column with no new question: pure continuation (or unrelated page)
-      const [cy0, cy1] = contRange(b, b.topRef, b.bottomLimit);
+      const [cy0, cy1] = contRange(b, contStart(b), b.bottomLimit);
       if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= cy0 - 2 && i.bot <= cy1 + 2 && !DECOR.test(i.s))) {
         const bot = colBot(b, cy0 - 2), y1 = Math.min(cy1, bot + 6);
         add(cur, bi, cy0, y1, false);
@@ -358,7 +372,7 @@ async function buildCrops(onProg) {
       } else curFull = false;
       return;
     }
-    const [cy0, cy1] = contRange(b, b.topRef, s[0].top - 4);
+    const [cy0, cy1] = contRange(b, contStart(b), s[0].top - 4);
     const contAbove = b.inCol.filter((i) => i.top >= cy0 - 2 && i.bot < cy1 + 2 && !DECOR.test(i.s));
     if (cur && curFull && !curDone && contAbove.length) add(cur, bi, cy0, Math.min(cy1, Math.max(...contAbove.map((i) => i.bot)) + 4), false);
     s.forEach((f, i) => add(f.n, bi, startEdge(b, f), i + 1 < s.length ? endEdge(b, f.top, s[i + 1].top) : Math.min(b.bottomLimit, colBot(b, f.top) + 6), true, f));
@@ -385,6 +399,8 @@ async function buildCrops(onProg) {
       for (const sg of byBlock[bi]) {
         const wipes = sg.first ? aboveItems(b, sg.f).filter((i) => i.bot + 3 > sg.y0 && i.top - 1 < sg.y1).map((i) => ({
           x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE })) : [];
+        b.spans.filter((i) => i.bot + 3 > sg.y0 && i.top - 1 < sg.y1).forEach((i) => wipes.push({
+          x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE }));
         const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.right - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first, wipes);
         if (part) (parts[sg.n] ||= []).push({ bi: +bi, part });
       }
