@@ -171,6 +171,7 @@ function removeRules(img) {
   const mask = new Uint8Array(w * h), PAD = 2, TOL = 3;
   // A page frame / column divider runs (nearly) the full height of the page; even a tall table's borders never get that long.
   const minV = Math.round(h * 0.55), minHfar = Math.round(w * 0.6), minHnear = Math.round(w * 0.2);
+  const minStub = Math.round(h * 0.03);
   const vx = [], hy = [];
   const vruns = [];
   for (let x = 0; x < w; x++) {                               // vertical rules
@@ -179,7 +180,8 @@ function removeRules(img) {
       const dk = y < h && dark((y * w + x) * 4);
       if (dk) { if (start < 0) start = y; last = y; gap = 0; }
       else if (start >= 0 && (++gap > TOL || y === h)) {
-        if (last - start + 1 >= minV) { vruns.push([x, start, last]); vx.push(x); }
+        // the column divider is removed even when it is only a short stub (the last, half-empty page of a paper)
+        if (last - start + 1 >= minV || (last - start + 1 >= minStub && Math.abs(x / w - 0.5) < 0.007)) { vruns.push([x, start, last]); vx.push(x); }
         start = -1; gap = 0;
       }
     }
@@ -225,6 +227,11 @@ async function buildCrops(onProg) {
     pctx.fillStyle = '#fff'; pctx.fillRect(0, 0, probe.width, probe.height);
     await page.render({ canvasContext: pctx, viewport: lv }).promise;
     const img = pctx.getImageData(0, 0, probe.width, probe.height);
+    const marks = tc.items.filter((it) => /^[■▪]+$/.test(it.str.trim()) && it.str.trim()).map((it) => ({ x: it.transform[4], w: it.width || 0, top: H - it.transform[5] - (it.height || 10), bot: H - it.transform[5] + (it.height || 10) * 0.35 }));
+    marks.forEach((m) => {                                      // blank them in the probe so they do not count as drawing
+      for (let y = Math.max(0, Math.floor((m.top - 1) * R)); y < Math.min(img.height, Math.ceil((m.bot + 2) * R)); y++)
+        for (let x = Math.max(0, Math.floor((m.x - 1) * R)); x < Math.min(img.width, Math.ceil((m.x + m.w + 1) * R)); x++) { const k = (y * img.width + x) * 4; img.data[k] = img.data[k + 1] = img.data[k + 2] = 255; }
+    });
     // Solid dark bars (section banners such as "SECTION-II (MATHEMATICS)") anywhere on the page, found per column.
     // Detected before removeRules, which would wipe them as thick rules. They are never part of a question.
     const bandsByCol = [0, 1].map((col) => {
@@ -291,7 +298,7 @@ async function buildCrops(onProg) {
         const fsSorted = items.map((i) => i.fs).sort((m, n) => m - n), medFs = fsSorted[Math.floor(fsSorted.length / 2)] || 10;
         const isSmall = (i) => i.fs < 0.8 * medFs;
         const hdrBot = zTop === 0 ? Math.max(-Infinity, ...items.filter((i) => isSmall(i) && i.top < 0.15 * H && !items.some((o) => !isSmall(o) && Math.abs(o.base - i.base) <= 4)).map((i) => i.bot)) : -Infinity;
-        blocks.push({ p, col, zone: z, zoneTop: zTop, zoneBot: zBot, topRef: zTop > 0 ? zTop + 2 : T0 - 4, W, H, x0, x1, inCol, spans, hdrBot, ink, rough, ry,
+        blocks.push({ p, col, zone: z, zoneTop: zTop, zoneBot: zBot, topRef: zTop > 0 ? zTop + 2 : T0 - 4, W, H, x0, x1, inCol, spans, marks: marks.filter((m) => m.x + m.w > x0 && m.x < x1), hdrBot, ink, rough, ry,
           bands: bandsByCol[col].filter((bd) => bd.bot > zTop + 2 && bd.top < zBot - 2),
           bottomLimit: z === zones.length - 1 ? softLimit : Math.min(softLimit, zBot - 1), left, right, starts });
       }
@@ -303,7 +310,9 @@ async function buildCrops(onProg) {
   // where a question that starts at `top` may begin: just above its first line, but never inside the line above it
   const startEdge = (b, f) => {
     const bd = b.bands.filter((x) => x.bot <= f.top + 2 && x.bot > f.top - 8)[0];      // a banner right above the question
-    return Math.max(f.top - 4, bd ? bd.bot + 2 : -Infinity);
+    // tall maths on the question's own first line (fraction numerators, matrix rows) sticks up above the number: keep it
+    const raised = b.inCol.filter((i) => i.fs < 30 && i.x > f.x + 6 && i.base > f.base - 9 && i.base < f.base - 1).map((i) => i.top - 2);
+    return Math.max(Math.min(f.top - 4, ...raised), bd ? bd.bot + 2 : -Infinity);
   };
   // Lines just above a question that are NOT part of it: heading-like text at the left margin
   // (e.g. "Single Correct Type Questions"). They are erased from the crop where they sit, so tall maths on the
@@ -330,15 +339,28 @@ async function buildCrops(onProg) {
     return Math.max(last, ...b.inCol.filter((i) => i.top >= fromTop && i.bot < limit).map((i) => i.bot));
   };
   const maxBot = Math.max(...blocks.map((b) => colBot(b, b.starts.length ? b.starts[0].top : b.topRef + 4)), 0);
-  const fullTarget = (b) => Math.min(maxBot, b.zoneBot - 6);   // where a full column ends (above a banner, that is the banner)
 
   // work out which slice(s) of which block belong to each question
   const segs = {};                      // n -> [{bi, y0, y1, first}]
   const add = (n, bi, y0, y1, first, f) => (segs[n] ||= []).push({ bi, y0, y1, first, f });
-  let cur = null, curFull = false, curDone = false;   // question we are inside / ran to the bottom of its column? / already has its options?
+  // cur = question we are inside; curFree = empty space left below it in its column; curDone = it already has its options
+  let cur = null, curFree = Infinity, curDone = false, curIncomplete = false;
   const hasOpts = (b, y0, y1) => {
     const t = b.inCol.filter((i) => i.top >= y0 - 2 && i.bot <= y1 + 2).map((i) => i.s).join(' ');
-    return /\(\s*(1|A)\s*\)/.test(t) && /\(\s*(4|D)\s*\)/.test(t);
+    const num = /\(\s*1\s*\)/.test(t) && /\(\s*4\s*\)/.test(t);                // (1) ... (4)
+    const alpha = /\(\s*A\s*\)/.test(t) && /\(\s*D\s*\)/.test(t);              // (A) ... (D)
+    // a match-the-column table labels its rows (A)-(D) / (I)-(IV): those are NOT the answer options
+    const match = /\bList\s*-?\s*I\b/i.test(t) || /\(\s*IV\s*\)/.test(t);
+    return num || (alpha && !match);
+  };
+  // Options started but not finished ((A),(B) but no (D); (1) but no (4); or a match table with no numbered options yet):
+  // the rest is certainly in the next column, whatever the free space looks like (balanced columns, last pages ...).
+  const optsIncomplete = (b, y0, y1) => {
+    const t = b.inCol.filter((i) => i.top >= y0 - 2 && i.bot <= y1 + 2).map((i) => i.s).join(' ');
+    const has = (re) => re.test(t);
+    const n1 = has(/\(\s*1\s*\)/), n4 = has(/\(\s*4\s*\)/), a1 = has(/\(\s*A\s*\)/), a4 = has(/\(\s*D\s*\)/);
+    const match = has(/\bList\s*-?\s*I\b/i) || has(/\(\s*IV\s*\)/);
+    return (n1 && !n4) || (a1 && !a4 && !match) || (match && !n4);
   };
   // part of a column above its first question (or the whole column) that can continue the previous question:
   // skips banners - content above a banner stays, content below a banner is used when nothing precedes it
@@ -359,27 +381,39 @@ async function buildCrops(onProg) {
     return Math.max(b.topRef, hb + 2, b.hdrBot + 2);
   };
   let prevB = null;
+  // bottom of drawing/text between two heights in this column (ink rows, so figures without text count too); -1 if empty
+  const inkBottom = (b, y0, y1) => { let last = -1; for (let r = Math.max(0, Math.floor(y0 * R)); r < Math.min(b.ink.length, Math.ceil(y1 * R)); r++) if (b.ink[r]) last = r / R; return last; };
+  // Is the stuff at the top of this column the rest of the previous question? Yes if it has content and could NOT have
+  // fitted into the space that was left under that question (otherwise it would have been placed there).
+  const continues = (b, cy0, cy1) => {
+    if (!cur || curDone || cur === lastN) return null;
+    const bot = inkBottom(b, cy0, cy1);
+    if (bot < 0 || !b.inCol.some((i) => i.top >= cy0 - 2 && i.bot <= cy1 + 2 && !DECOR.test(i.s))) return null;
+    const end = Math.min(cy1, bot + 4);
+    return curIncomplete || end - cy0 > curFree - 3 ? end : null;
+  };
   blocks.forEach((b, bi) => {
     const s = b.starts;
-    if (prevB && prevB.p === b.p && prevB.zone !== b.zone) curFull = false;   // a question never runs on below a section banner
+    if (prevB && prevB.p === b.p && prevB.zone !== b.zone) curFree = Infinity;   // a question never runs on below a section banner
     prevB = b;
     if (!s.length) {                    // a column with no new question: pure continuation (or unrelated page)
       const [cy0, cy1] = contRange(b, contStart(b), b.bottomLimit);
-      if (cur && curFull && !curDone && cur !== lastN && b.ink.some(Boolean) && b.inCol.some((i) => i.top >= cy0 - 2 && i.bot <= cy1 + 2 && !DECOR.test(i.s))) {
-        const bot = colBot(b, cy0 - 2), y1 = Math.min(cy1, bot + 6);
-        add(cur, bi, cy0, y1, false);
-        curFull = bot >= fullTarget(b) - 25; curDone = hasOpts(b, cy0, y1);
-      } else curFull = false;
+      const end = continues(b, cy0, cy1);
+      if (end != null) {
+        add(cur, bi, cy0, end, false);
+        curFree = b.bottomLimit - end; curDone = hasOpts(b, cy0, end); curIncomplete = curIncomplete && !curDone && optsIncomplete(b, cy0, end);
+      } else { curFree = Infinity; curIncomplete = false; }
       return;
     }
     const [cy0, cy1] = contRange(b, contStart(b), s[0].top - 4);
-    const contAbove = b.inCol.filter((i) => i.top >= cy0 - 2 && i.bot < cy1 + 2 && !DECOR.test(i.s));
-    if (cur && curFull && !curDone && contAbove.length) add(cur, bi, cy0, Math.min(cy1, Math.max(...contAbove.map((i) => i.bot)) + 4), false);
+    const end = continues(b, cy0, cy1);
+    if (end != null) add(cur, bi, cy0, end, false);
     s.forEach((f, i) => add(f.n, bi, startEdge(b, f), i + 1 < s.length ? endEdge(b, f.top, s[i + 1].top) : Math.min(b.bottomLimit, colBot(b, f.top) + 6), true, f));
     const last = s[s.length - 1], lastSeg = segs[last.n][segs[last.n].length - 1];
-    cur = last.n; curFull = colBot(b, last.top) >= fullTarget(b) - 25; curDone = hasOpts(b, lastSeg.y0, lastSeg.y1);
+    cur = last.n; curFree = b.bottomLimit - colBot(b, last.top); curDone = hasOpts(b, lastSeg.y0, lastSeg.y1); curIncomplete = !curDone && optsIncomplete(b, lastSeg.y0, lastSeg.y1);
   });
 
+  window.__dbg = { blocks, segs };           // lets a test check that no text on a page was left out of every crop
   // pass 2: render each needed page once and cut the slices
   const byBlock = {};
   Object.entries(segs).forEach(([n, arr]) => arr.forEach((sg) => (byBlock[sg.bi] ||= []).push({ n: +n, ...sg })));
@@ -399,6 +433,8 @@ async function buildCrops(onProg) {
       for (const sg of byBlock[bi]) {
         const wipes = sg.first ? aboveItems(b, sg.f).filter((i) => i.bot + 3 > sg.y0 && i.top - 1 < sg.y1).map((i) => ({
           x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE })) : [];
+        b.marks.filter((i) => i.bot + 3 > sg.y0 && i.top - 1 < sg.y1).forEach((i) => wipes.push({
+          x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE }));
         b.spans.filter((i) => i.bot + 3 > sg.y0 && i.top - 1 < sg.y1).forEach((i) => wipes.push({
           x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE }));
         const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.right - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first, wipes);
