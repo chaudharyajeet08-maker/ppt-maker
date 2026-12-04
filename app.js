@@ -196,7 +196,8 @@ function removeRules(img) {
       if (dk) { if (start < 0) start = x; last = x; gap = 0; }
       else if (start >= 0 && (++gap > TOL || x === w)) {
         const len = last - start + 1;
-        if (len >= minHfar || (len >= minHnear && (nearV(start) || nearV(last)))) { hruns.push([y, start, last]); hy.push(y); }
+        // a page/column frame line meets a vertical rule at BOTH ends; a table that merely reaches the frame meets it at one end only
+        if (len >= minHfar || (len >= minHnear && nearV(start) && nearV(last))) { hruns.push([y, start, last]); hy.push(y); }
         start = -1; gap = 0;
       }
     }
@@ -269,6 +270,19 @@ async function buildCrops(onProg) {
       }
     }
     const softLimit = Math.max(bottomLimit, ...items.map((i) => i.bot)) + 1;
+    // Anything that also puts ink into the gutter between the columns is a page-wide element (a QR code, a feedback strip, an ad),
+    // never part of one question: a question in a column ends above it.
+    const wideRuns = (() => {
+      const gx0 = Math.floor(COLS[0][1] * W * R) + 1, gx1 = Math.floor(COLS[1][0] * W * R) - 1, runs = [];
+      let start = -1, last = -1;
+      for (let y = 0; y <= img.height; y++) {
+        let ink = false;
+        if (y < img.height) for (let x = gx0; x <= gx1 && x < img.width; x++) { const k = (y * img.width + x) * 4; if (img.data[k] * 0.299 + img.data[k + 1] * 0.587 + img.data[k + 2] * 0.114 < 110) { ink = true; break; } }   // dark ink only: a pale watermark in the middle is not a page-wide element
+        if (ink) { if (start < 0) start = y; last = y; }
+        else if (start >= 0 && (y - last > 12 || y === img.height)) { if (last - start >= 5) runs.push({ top: start / R, bot: last / R }); start = -1; }
+      }
+      return runs;
+    })();
     // zones of this page: the stretches between section banners (a banner's exact rows come from the dark bars found above)
     const bt = bannerTops(tc.items.map((it) => ({ str: it.str, x: it.transform[4], w: it.width || 0, y: it.transform[5], h: it.height || 10 })), H, W);
     const allBands = [...bandsByCol[0], ...bandsByCol[1]];
@@ -300,15 +314,21 @@ async function buildCrops(onProg) {
         let left = tMin - 8, right = x1;                        // crop window: the text's own edges, but never across a frame/divider line
         const lr = rx.filter((r) => r < tMin - 1 && r > tMin - 24).pop(); if (lr != null) left = Math.max(left, lr + 3);
         const rr = rx.filter((r) => r > tMax + 1 && r < x1 + 14)[0]; if (rr != null) right = Math.max(Math.min(right, rr - 3), Math.min(x1, rr - 1.5));
+        right = Math.max(right, Math.min(tMax + 2, x1 + 12));   // never clip text that overhangs the window (frame lines are erased separately)
         // text that overlaps this column but starts left of it / ends right of it is a page-wide line (running header, sub-title)
         const spans = items.filter((it) => it.fs < 30 && it.w > 0 && it.x + it.w > x0 + 2 && it.x < x1 && (it.x < x0 - 4 || it.x + it.w > x1 + 6) && it.top >= zTop - 1 && it.top < zBot - 1);
         // running page header: small print in the top strip of the page, alone on its line (sub/superscripts share a line with normal text)
         const fsSorted = items.map((i) => i.fs).sort((m, n) => m - n), medFs = fsSorted[Math.floor(fsSorted.length / 2)] || 10;
         const isSmall = (i) => i.fs < 0.8 * medFs;
-        const hdrBot = zTop === 0 ? Math.max(-Infinity, ...items.filter((i) => isSmall(i) && i.top < 0.15 * H && !items.some((o) => !isSmall(o) && Math.abs(o.base - i.base) <= 4)).map((i) => i.bot)) : -Infinity;
+        const lone = items.filter((i) => isSmall(i) && i.top < 0.15 * H && !items.some((o) => !isSmall(o) && Math.abs(o.base - i.base) <= 4));
+        const lines = {}; lone.forEach((i) => { (lines[Math.round(i.base / 2)] ||= []).push(i); });
+        // only a line with real text counts as a header; the lone small digits of a fraction in the top strip do not
+        const hdrBot = zTop === 0 ? Math.max(-Infinity, ...Object.values(lines).filter((ln) => ln.reduce((n, i) => n + i.s.trim().length, 0) >= 12 && Math.max(...ln.map((i) => i.x + i.w)) - Math.min(...ln.map((i) => i.x)) >= 0.15 * W).flatMap((ln) => ln.map((i) => i.bot))) : -Infinity;
         blocks.push({ p, col, zone: z, zoneTop: zTop, zoneBot: zBot, topRef: zTop > 0 ? zTop + 2 : T0 - 4, W, H, x0, x1, inCol, spans, marks: marks.filter((m) => m.x + m.w > x0 && m.x < x1), hdrBot, ink, inkClean, rough, ry,
           bands: bandsByCol[col].filter((bd) => bd.bot > zTop + 2 && bd.top < zBot - 2),
-          bottomLimit: z === zones.length - 1 ? softLimit : Math.min(softLimit, zBot - 1), left, right, starts });
+          bottomLimit: Math.min(z === zones.length - 1 ? softLimit : Math.min(softLimit, zBot - 1),
+            (() => { const w = starts.length ? wideRuns.find((r) => r.top > starts[0].top + 15 && r.top < zBot) : null; return w ? w.top - 2 : Infinity; })()),
+          left, right, starts });
       }
     });
     page.cleanup();
@@ -333,18 +353,24 @@ async function buildCrops(onProg) {
   // Everything joined to the line, with no blank band of 10pt or more in between, belongs to that question; the first such
   // blank band above it is the border to the previous question. Returns the y where that drawing starts, or null.
   const inkTopOf = (b, g, floor) => {
-    const lo = Math.max(0, Math.floor(Math.max(floor, g.base - 40) * R));    // maths never reaches more than ~40pt above its line
+    let lo = Math.max(0, Math.floor(Math.max(floor, g.base - 40) * R));      // maths never reaches more than ~40pt above its line
+    // a section heading right above is a hard border: everything below it, down to the line, belongs to this question
+    const hd = Math.max(-Infinity, ...b.inCol.filter((i) => DECOR.test(i.s) && i.bot < g.base - 4 && i.bot > floor).map((i) => i.bot));
+    const hardBorder = hd > -Infinity && Math.floor(hd * R) + 1 > lo;
+    if (hardBorder) lo = Math.floor(hd * R) + 1;
     let clusterTop = g.top, run = 0, found = null;
     for (let r = Math.floor(g.base * R) - 2; r >= lo; r--) {
       if (b.inkClean[r]) { clusterTop = r / R; run = 0; } else if (++run >= 10) { found = clusterTop; break; }
     }
+    if (found == null && hardBorder) found = clusterTop;
     if (found == null) return null;
     // Tall maths sits mid-line. If a normal text line (one that starts at the text margin) is inside the joined drawing, that
     // is the previous question's last line, so the blank band was not really the border: do not use it.
     const own = b.inCol.filter((i) => i.fs < 30 && Math.abs(i.base - g.base) <= 2 && i.x > g.x + 6).map((i) => i.x);
     const margin = own.length ? Math.min(...own) : g.x + 28;
-    return b.inCol.some((i) => i.fs < 30 && i.top >= found - 1 && i.base < g.base - 9 && i.x <= margin + 6) ? null : found;
+    return b.inCol.some((i) => i.fs < 30 && i.top >= found - 1 && i.base < g.base - 9 && i.x <= margin + 6 && !DECOR.test(i.s)) ? null : found;
   };
+
 
 
   // Where one question ends and the next begins: in the gap between the last real line of the first and the first
@@ -356,7 +382,7 @@ async function buildCrops(onProg) {
       // the first question's own lines are those that end above the blank band; tall maths of g starts below it
       const above = b.inCol.filter((i) => i.fs < 30 && i.top >= f.top - 2 && i.bot <= ct + 1).map((i) => i.bot);
       const prevBot = above.length ? Math.max(...above) : f.top + 10;
-      return Math.max(prevBot + 0.5, ct - 1.5);
+      return Math.max(prevBot + 0.5, ct - 3);
     }
     // packed tightly (no blank band): cut between the real lines
     const above = b.inCol.filter((i) => i.fs < 30 && i.top >= f.top - 2 && i.base < g.base - 9).map((i) => i.bot);
@@ -451,7 +477,7 @@ async function buildCrops(onProg) {
       } else { curFree = Infinity; curIncomplete = false; }
       return;
     }
-    const [cy0, cy1] = contRange(b, contStart(b), s[0].top - 4);
+    const [cy0, cy1] = contRange(b, contStart(b), Math.min(s[0].top - 4, startEdge(b, s[0]) - 1));   // stop above the next question's own tall maths
     const end = continues(b, cy0, cy1);
     if (end != null) add(cur, bi, cy0, end, false);
     s.forEach((f, i) => {
@@ -528,7 +554,7 @@ async function buildCrops(onProg) {
           x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE }));
         b.spans.filter((i) => i.bot + 3 > sg.y0 && i.top - 1 < sg.y1).forEach((i) => wipes.push({
           x0: (i.x - 2 - b.left) * SCALE, x1: (i.x + i.w + 2 - b.left) * SCALE, y0: (i.top - 1 - sg.y0) * SCALE, y1: (i.bot + 3 - sg.y0) * SCALE }));
-        const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.right - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first, wipes);
+        const part = invertRegion(ctx, b.left * SCALE, sg.y0 * SCALE, (b.right - b.left) * SCALE, (sg.y1 - sg.y0) * SCALE, !sg.first || wipes.length > 0, wipes);
         if (part) (parts[sg.n] ||= []).push({ bi: +bi, y0: sg.y0, part });
       }
     }
