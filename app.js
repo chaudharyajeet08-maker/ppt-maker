@@ -623,6 +623,46 @@ async function buildPdfBlob(parts, test) {
   return new Blob(chunks, { type: 'application/pdf' });
 }
 
+// ---------- PNG images: every question as its own PNG, bundled in one ZIP (a phone cannot take 180 downloads) ----------
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = (u8) => { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const dataUrlBytes = (d) => { const bin = atob(d.slice(d.indexOf(',') + 1)), u = new Uint8Array(bin.length); for (let k = 0; k < bin.length; k++) u[k] = bin.charCodeAt(k); return u; };
+
+function zipStore(files) {                 // files: [{name, data: Uint8Array}] -> Blob (plain "stored" zip, opens everywhere)
+  const enc = new TextEncoder(), chunks = [], central = []; let offset = 0;
+  const now = new Date(), dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1), dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  for (const f of files) {
+    const name = enc.encode(f.name), crc = crc32(f.data), size = f.data.length;
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); lh.setUint16(8, 0, true);
+    lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true); lh.setUint32(14, crc, true); lh.setUint32(18, size, true); lh.setUint32(22, size, true);
+    lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+    chunks.push(new Uint8Array(lh.buffer), name, f.data);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true);
+    ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true); ch.setUint32(16, crc, true); ch.setUint32(20, size, true); ch.setUint32(24, size, true);
+    ch.setUint16(28, name.length, true); ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), name);
+    offset += 30 + name.length + size;
+  }
+  const cdSize = central.reduce((n, c) => n + c.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true); end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+  return new Blob([...chunks, ...central, new Uint8Array(end.buffer)], { type: 'application/zip' });
+}
+
+async function buildPngZip(parts) {
+  const files = []; const multi = parts.length > 1;
+  for (const part of parts) {
+    for (let n = part.from; n <= part.to; n++) {
+      const c = crops[n]; if (!c) continue;
+      files.push({ name: `${multi ? part.subject + '/' : ''}Q${String(n).padStart(3, '0')}.png`, data: dataUrlBytes(c.url) });
+    }
+  }
+  if (!files.length) throw new Error('no questions in the chosen range');
+  return zipStore(files);
+}
+
 // Downloads: a phone shows a download prompt per file and cancels the first when a second starts on its own.
 // So a single file downloads straight away; several files are offered as buttons you tap one after another.
 const results = $('results');
@@ -644,7 +684,7 @@ $('go').onclick = async () => {
   })).filter((r) => r.on && r.from && r.to && r.to >= r.from);
   if (!rows.length) { setStatus('Select at least one subject (with a question range).', 'warn'); return; }
   const fmt = document.querySelector('input[name=fmt]:checked').value;
-  const label = { ppt: 'PPT', pdf: 'PDF', both: 'PPT and PDF' }[fmt];
+  const label = { ppt: 'PPT', pdf: 'PDF', both: 'PPT and PDF', png: 'question images' }[fmt];
   $('go').disabled = true;
   try {
     if (!assets) {
@@ -661,8 +701,8 @@ $('go').onclick = async () => {
     // one group = one set of files. All ticked subjects together when "combine" is on, otherwise one group per subject.
     const toPart = (r) => ({ subject: r.s, from: r.from, to: Math.min(r.to, found.length), chapter: r.chap });
     const groups = combine && rows.length > 1 ? [rows.map(toPart)] : rows.map((r) => [toPart(r)]);
-    const wantPpt = fmt !== 'pdf', wantPdf = fmt !== 'ppt';
-    const totalFiles = groups.length * (wantPpt + wantPdf);
+    const wantPpt = fmt === 'ppt' || fmt === 'both', wantPdf = fmt === 'pdf' || fmt === 'both', wantPng = fmt === 'png';
+    const totalFiles = groups.length * (wantPpt + wantPdf + wantPng);
     clearResults();
     let i = 0, made = 0; const failed = [];
     for (const parts of groups) {
@@ -673,6 +713,7 @@ $('go').onclick = async () => {
           const base = deckBase(parts, test);
           if (wantPpt) { offerFile(`${base}.pptx`, await buildPptxBlob(parts, test), totalFiles === 1); made++; }
           if (wantPdf) { offerFile(`${base}.pdf`, await buildPdfBlob(parts, test), totalFiles === 1); made++; }
+          if (wantPng) { const zb = await buildPngZip(parts); offerFile(`${parts.map((p) => p.subject).join('-')}_${safeName(test || 'Test').slice(0, 80)}_Question_Images.zip`, zb, totalFiles === 1); made++; }
           break;
         } catch (e) {
           console.error(e);
