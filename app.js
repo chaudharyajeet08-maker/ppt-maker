@@ -56,8 +56,12 @@ async function loadFile(file) {
   try {
     const buf = await file.arrayBuffer();
     pdf = await pdfjs.getDocument({ data: buf }).promise;
-    found = await scanQuestions(pdf);
-    if (!found.length) { setStatus('No questions were detected in this PDF. A 2-column numbered paper ("1.", "2." ...) is required.', 'err'); return; }
+    found = await scanQuestions(pdf, false);
+    SINGLE = false;
+    const one = await scanQuestions(pdf, true);          // single-column papers (e.g. JEE Advanced): numbers sit at the left margin only
+    if (one.length > found.length || (one.length === found.length && !found.some((f) => f.col === 1))) { found = one; SINGLE = true; }
+    COLS = SINGLE ? COLS_ONE : COLS_TWO;
+    if (!found.length) { setStatus('No questions were detected in this PDF. A numbered paper ("1.", "2." ...) is required.', 'err'); return; }
     const detected = subjectRanges(found);      // from the paper's own subject headings when it has them
     if (detected) {
       SUBJECTS.forEach((sub) => {
@@ -85,7 +89,7 @@ function bannerTops(items, H, W) {   // items: {str, x, w, y, h}; returns the y 
 }
 const zoneOf = (tops, y) => tops.filter((t) => t < y - 2).length;   // how many banners lie above y
 
-async function scanQuestions(pdf) {
+async function scanQuestions(pdf, single) {
   let expected = 1; const out = []; const headings = [];
   for (let p = 1; p <= pdf.numPages; p++) {
     setBar(p / pdf.numPages * 0.5);
@@ -101,20 +105,20 @@ async function scanQuestions(pdf) {
       const top = H - it.y - it.h, near = bt.findIndex((t) => Math.abs(t - top) <= 8);   // on the banner line itself -> applies below it
       headings.push({ sub: m[1], page: p, zone: near >= 0 ? near + 1 : zoneOf(bt, top), top });
     }
-    for (const col of [0, 1]) {
-      const inCol = its.filter((it) => (col === 0 ? it.x < W * 0.5 : it.x >= W * 0.5));
+    for (const col of single ? [0] : [0, 1]) {
+      const inCol = single ? its : its.filter((it) => (col === 0 ? it.x < W * 0.5 : it.x >= W * 0.5));
       const lines = {};
       inCol.forEach((it) => { const k = Math.round(it.y / 2); (lines[k] ||= []).push(it); });
       for (const arr of Object.values(lines)) {
         arr.sort((a, b) => a.x - b.x);
         const first = arr[0];
-        const okX = col === 0 ? first.x >= W * 0.02 && first.x <= W * 0.10 : first.x >= W * 0.49 && first.x <= W * 0.58;
+        const okX = single ? first.x >= W * 0.02 && first.x <= W * 0.15 : col === 0 ? first.x >= W * 0.02 && first.x <= W * 0.10 : first.x >= W * 0.49 && first.x <= W * 0.58;
         if (!okX) continue;
         let joined = '', hit = false;
         for (let k = 0; k < Math.min(4, arr.length); k++) {
           if (k > 0 && arr[k].x - (arr[k - 1].x + arr[k - 1].w) > 4) break;
           joined += arr[k].str;
-          const m = /^\s*(\d{1,3})\.(?:\s|$)/.exec(joined);
+          const m = (single ? /^\s*(?:Q\.?\s*)?(\d{1,3})[.)](?:\s|$)/ : /^\s*(\d{1,3})\.(?:\s|$)/).exec(joined);
           if (m) { cands.push({ n: +m[1], col, x: first.x, top: H - first.y - first.h, base: H - first.y, page: p, zone: zoneOf(bt, H - first.y - first.h) }); hit = true; break; }
         }
         // some papers print a number without its dot ("68  Let O be ..."): a lone number at the margin followed by a clear gap
@@ -159,7 +163,9 @@ function subjectRanges(list) {
 //  - continue from the bottom of one column to the top of the next column, or
 //  - continue from the last column of one page to the first column of the next page.
 // Pieces are found in reading order (page, left column, right column) and stacked into one image.
-const COLS = [[0.037, 0.4965], [0.508, 0.971]];   // left/right edge of each column window as a fraction of the page width
+let COLS = [[0.037, 0.4965], [0.508, 0.971]];
+const COLS_TWO = COLS, COLS_ONE = [[0.037, 0.971], [0.9712, 0.9714]];   // single-column papers: one wide window, second one an unused sliver
+let SINGLE = false;   // left/right edge of each column window as a fraction of the page width
 const FOOT = 0.955;   // text below this fraction of the page height is a footer (page number etc.)
 const GAP_PT = 45;    // a blank band taller than this ends a question's figure
 
@@ -182,7 +188,7 @@ function removeRules(img) {
       if (dk) { if (start < 0) start = y; last = y; gap = 0; }
       else if (start >= 0 && (++gap > TOL || y === h)) {
         // the column divider is removed even when it is only a short stub (the last, half-empty page of a paper)
-        if (last - start + 1 >= minV || (last - start + 1 >= minStub && Math.abs(x / w - 0.5) < 0.0035)) { vruns.push([x, start, last]); vx.push(x); }
+        if (last - start + 1 >= minV || (!SINGLE && last - start + 1 >= minStub && Math.abs(x / w - 0.5) < 0.0035)) { vruns.push([x, start, last]); vx.push(x); }
         start = -1; gap = 0;
       }
     }
@@ -272,7 +278,7 @@ async function buildCrops(onProg) {
     const softLimit = Math.max(bottomLimit, ...items.map((i) => i.bot)) + 1;
     // Anything that also puts ink into the gutter between the columns is a page-wide element (a QR code, a feedback strip, an ad),
     // never part of one question: a question in a column ends above it.
-    const wideRuns = (() => {
+    const wideRuns = SINGLE ? [] : (() => {
       const gx0 = Math.floor(COLS[0][1] * W * R) + 1, gx1 = Math.floor(COLS[1][0] * W * R) - 1, runs = [];
       let start = -1, last = -1;
       for (let y = 0; y <= img.height; y++) {
